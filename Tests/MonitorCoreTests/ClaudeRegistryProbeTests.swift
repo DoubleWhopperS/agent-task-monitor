@@ -1,0 +1,65 @@
+import Foundation
+import Testing
+@testable import MonitorCore
+
+@Suite struct ClaudeRegistryProbeTests {
+    let processes = StubProcesses(alive: [1001, 1002, 1003, 1004, 1007])
+
+    func observe() -> ProbeResult {
+        ClaudeRegistryProbe(root: Fixtures.root.appendingPathComponent("claude/sessions"), processes: processes).observe()[0]
+    }
+
+    @Test func derivesStateFromStatusAndLiveness() {
+        let sessions = observe().sessions
+        #expect(sessions.session(uuid(101))?.state == .running)
+        #expect(sessions.session(uuid(102))?.state == .idle)       // status written right after start
+        #expect(sessions.session(uuid(103))?.state == .completed)  // idle, changed a minute after start
+        #expect(sessions.session(uuid(104))?.state == .waiting)
+        #expect(sessions.session(uuid(105))?.state == .aborted)    // busy but the process is gone
+        #expect(sessions.session(uuid(106))?.state == .ended)      // idle and the process is gone
+        #expect(sessions.session(uuid(107))?.state == .unknown)    // no status yet
+    }
+
+    @Test func processGoneWhileWaitingIsAborted() {
+        let probe = ClaudeRegistryProbe(root: Fixtures.root.appendingPathComponent("claude/sessions"), processes: StubProcesses(alive: []))
+        #expect(probe.observe()[0].sessions.session(uuid(104))?.state == .aborted)
+    }
+
+    @Test func nonPositivePidsAreNeverAlive() {
+        #expect(!LiveProcessTable().isAlive(pid: 0))
+        #expect(!LiveProcessTable().isAlive(pid: -1))
+    }
+
+    @Test func mapsEntrypoints() {
+        let sessions = observe().sessions
+        #expect(sessions.session(uuid(101))?.entry == .cli)
+        #expect(sessions.session(uuid(103))?.entry == .gui)
+        #expect(sessions.session(uuid(105))?.entry == .hosted)
+    }
+
+    @Test func skipsCorruptAndForeignFiles() {
+        let result = observe()
+        #expect(result.status == .ok)
+        #expect(result.sessions.count == 7)
+        #expect(result.sessions.allSatisfy { $0.sessionID != "ignored" })
+    }
+
+    @Test func missingRootMeansNotInstalled() {
+        let probe = ClaudeRegistryProbe(root: URL(fileURLWithPath: "/nonexistent/atm-tests"), processes: processes)
+        #expect(probe.observe()[0].status == .notInstalled)
+    }
+
+    @Test func reusedPidIsNotTheRecordedProcess() {
+        var stub = processes
+        stub.startTimes[1001] = Date(timeIntervalSince1970: 1_768_471_200 + 3600) // an hour after procStart (UTC)
+        let probe = ClaudeRegistryProbe(root: Fixtures.root.appendingPathComponent("claude/sessions"), processes: stub)
+        #expect(probe.observe()[0].sessions.session(uuid(101))?.state == .aborted)
+    }
+
+    @Test func procStartIsAcceptedInUTC() {
+        var stub = processes
+        stub.startTimes[1001] = Date(timeIntervalSince1970: 1_768_471_200) // Thu Jan 15 10:00:00 2026 UTC
+        let probe = ClaudeRegistryProbe(root: Fixtures.root.appendingPathComponent("claude/sessions"), processes: stub)
+        #expect(probe.observe()[0].sessions.session(uuid(101))?.state == .running)
+    }
+}
