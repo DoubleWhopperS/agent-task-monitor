@@ -1,0 +1,261 @@
+import Foundation
+
+/// Reads Codex rollout files (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`).
+///
+/// Only lifecycle lines are decoded (`session_meta` and a handful of `event_msg` types).
+/// Message bodies are skipped and never stored. Files are read incrementally between polls.
+public final class CodexRolloutProbe: SessionProbe {
+    struct Summary: Equatable {
+        var id: String?
+        var cwd: String?
+        var sourceRaw = "<none>"
+        var originator: String?
+        var isSubagent = false
+        var parentID: String?
+        var startedAt: Date?
+        /// Name of the last lifecycle event (`task_started`, `task_complete`, `turn_aborted`, or a request type).
+        var lastLifecycle: String?
+        var lastLifecycleAt: Date?
+        var lastUserInputAt: Date?
+        /// A request-for-user event is the latest thing that happened in the turn.
+        var waitingOpen = false
+    }
+
+    private struct Cached {
+        var offset: UInt64
+        var summary: Summary
+    }
+
+    public let root: URL
+    public let maxAge: TimeInterval
+    private let processes: ProcessInspecting
+    private let now: () -> Date
+    private var cache: [String: Cached] = [:]
+
+    /// Event types that mean the agent is blocked on the user.
+    static let waitingEventTypes: Set<String> = [
+        "exec_approval_request", "apply_patch_approval_request", "request_user_input",
+        "elicitation_request", "request_permissions",
+    ]
+    static let lifecycleTypes: Set<String> = ["task_started", "task_complete", "turn_aborted"]
+
+    public init(
+        root: URL = DefaultRoots.codexSessions,
+        maxAge: TimeInterval = 48 * 3600,
+        processes: ProcessInspecting = LiveProcessTable(),
+        now: @escaping () -> Date = Date.init
+    ) {
+        self.root = root
+        self.maxAge = maxAge
+        self.processes = processes
+        self.now = now
+    }
+
+    public func observe() -> [ProbeResult] {
+        let source = "codex/rollouts"
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return [ProbeResult(runtime: .codex, source: source, status: .notInstalled, sessions: [])]
+        }
+        let cutoff = now().addingTimeInterval(-maxAge)
+        var sessions: [SessionObservation] = []
+        var unreadable = 0
+        var seen = 0
+        let codexProcesses = processes.processes(matching: { $0 == "codex" || $0.hasPrefix("codex-") })
+        let files = rolloutFiles()
+        let present = Set(files.map(\.path))
+        cache = cache.filter { present.contains($0.key) }
+
+        for file in files {
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+                  let modified = attributes[.modificationDate] as? Date, modified >= cutoff else { continue }
+            seen += 1
+            guard let summary = summary(for: file), let id = summary.id else {
+                unreadable += 1
+                continue
+            }
+            let entry = Self.entry(source: summary.sourceRaw, originator: summary.originator)
+            let alive: Bool? = (entry == .gui) ? nil : summary.cwd.map { Self.hasOwner(summary, cwd: $0, among: codexProcesses) }
+            sessions.append(SessionObservation(
+                runtime: .codex,
+                entry: entry,
+                entryRaw: summary.sourceRaw,
+                sessionID: id,
+                cwd: summary.cwd,
+                state: Self.classify(summary, alive: alive),
+                rawStatus: summary.lastLifecycle ?? "<none>",
+                processAlive: alive,
+                startedAt: summary.startedAt,
+                statusUpdatedAt: summary.lastLifecycleAt,
+                lastUserInputAt: summary.lastUserInputAt,
+                parentSessionID: summary.parentID,
+                isSubagent: summary.isSubagent
+            ))
+        }
+        let status: SourceStatus = (seen > 0 && unreadable == seen) ? .readLimited("rollout format not recognised") : .ok
+        return [ProbeResult(runtime: .codex, source: source, status: status, sessions: sessions)]
+    }
+
+    /// Rollouts do not record a pid and are not kept open, so a session is attributed to a live `codex`
+    /// process in the same working directory that started before the session's last activity. A process
+    /// started later cannot have written it (e.g. a new session in the same folder after a crash).
+    static func hasOwner(_ summary: Summary, cwd: String, among processes: [ProcessRecord]) -> Bool {
+        let folder = canonicalPath(cwd)
+        let lastActivity = [summary.startedAt, summary.lastLifecycleAt, summary.lastUserInputAt].compactMap { $0 }.max()
+        return processes.contains { process in
+            guard let processCWD = process.cwd, canonicalPath(processCWD) == folder else { return false }
+            guard let started = process.startedAt, let lastActivity else { return true }
+            return started <= lastActivity.addingTimeInterval(1)
+        }
+    }
+
+    static func classify(_ summary: Summary, alive: Bool?) -> SessionState {
+        if summary.waitingOpen { return alive == false ? .aborted : .waiting }
+        switch summary.lastLifecycle {
+        case "task_started"?:
+            return alive == false ? .aborted : .running
+        case "task_complete"?:
+            return alive == false ? .ended : .completed
+        case "turn_aborted"?:
+            return .aborted
+        case nil:
+            return alive == false ? .ended : .idle
+        case let event? where waitingEventTypes.contains(event) || event.hasSuffix("_approval_request"):
+            // The request was answered and the turn moved on.
+            return alive == false ? .aborted : .running
+        default:
+            return .unknown
+        }
+    }
+
+    public static func entry(source: String, originator: String?) -> Entry {
+        switch source {
+        case "cli": return .cli
+        case "vscode": return .gui
+        case "exec", "mcp", "app_server": return .hosted
+        default:
+            switch originator {
+            case "codex_cli_rs"?: return .cli
+            case "Codex Desktop"?, "codex_vscode"?: return .gui
+            case "codex_exec"?: return .hosted
+            default: return .unknown
+            }
+        }
+    }
+
+    // MARK: - Reading
+
+    private func rolloutFiles() -> [URL] {
+        guard let enumerator = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]
+        ) else { return [] }
+        var files: [URL] = []
+        for case let url as URL in enumerator
+        where url.lastPathComponent.hasPrefix("rollout-") && url.pathExtension == "jsonl" {
+            files.append(url)
+        }
+        return files
+    }
+
+    /// Reads new complete lines since the last poll and folds them into the cached summary.
+    private func summary(for file: URL) -> Summary? {
+        let key = file.path
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return cache[key]?.summary }
+        defer { try? handle.close() }
+        var cached = cache[key] ?? Cached(offset: 0, summary: Summary())
+        guard let end = try? handle.seekToEnd() else { return cached.summary }
+        if end < cached.offset { cached = Cached(offset: 0, summary: Summary()) } // truncated / replaced
+        guard end > cached.offset else {
+            cache[key] = cached
+            return cached.summary
+        }
+        try? handle.seek(toOffset: cached.offset)
+        guard let chunk = try? handle.read(upToCount: Int(end - cached.offset)) else { return cached.summary }
+        // Only consume up to the last newline; a partial trailing line is read again next time.
+        guard let lastNewline = chunk.lastIndex(of: 0x0A) else {
+            cache[key] = cached
+            return cached.summary
+        }
+        let complete = chunk[chunk.startIndex...lastNewline]
+        for line in complete.split(separator: 0x0A, omittingEmptySubsequences: true) {
+            Self.fold(line: Data(line), into: &cached.summary)
+        }
+        cached.offset += UInt64(complete.count)
+        cache[key] = cached
+        return cached.summary
+    }
+
+    private static let markers: [Data] = [
+        "\"session_meta\"", "\"task_started\"", "\"task_complete\"", "\"turn_aborted\"", "\"user_message\"",
+        "_approval_request\"", "\"request_user_input\"", "\"elicitation_request\"", "\"request_permissions\"",
+        "\"response_item\"", "\"event_msg\"",
+    ].map { Data($0.utf8) }
+
+    /// Folds one JSONL line into the summary. Only type names, ids, cwd and timestamps are kept.
+    static func fold(line: Data, into summary: inout Summary) {
+        // Cheap pre-filter so large message lines are not decoded unless they can matter.
+        let interesting = markers.prefix(9).contains { line.range(of: $0) != nil }
+        if !interesting {
+            if summary.waitingOpen, line.range(of: markers[9]) != nil || line.range(of: markers[10]) != nil,
+               line.range(of: Data("\"token_count\"".utf8)) == nil {
+                summary.waitingOpen = false // the turn moved on after the request
+            }
+            return
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              let type = object["type"] as? String else { return }
+        let timestamp = (object["timestamp"] as? String).flatMap(parseTimestamp)
+        let payload = object["payload"] as? [String: Any] ?? [:]
+        switch type {
+        case "session_meta":
+            summary.id = (payload["id"] as? String) ?? (payload["session_id"] as? String)
+            summary.cwd = payload["cwd"] as? String
+            summary.originator = payload["originator"] as? String
+            summary.startedAt = (payload["timestamp"] as? String).flatMap(parseTimestamp) ?? timestamp
+            summary.parentID = payload["parent_thread_id"] as? String
+            if let source = payload["source"] as? String {
+                summary.sourceRaw = source
+            } else if let source = payload["source"] as? [String: Any], let sub = source["subagent"] {
+                summary.isSubagent = true
+                if let kind = sub as? String {
+                    summary.sourceRaw = "subagent:\(kind)"
+                } else if let kind = (sub as? [String: Any])?.keys.sorted().first {
+                    let detail = (sub as? [String: Any])?[kind] as? String
+                    summary.sourceRaw = "subagent:\(detail ?? kind)"
+                } else {
+                    summary.sourceRaw = "subagent"
+                }
+            }
+            if summary.parentID != nil { summary.isSubagent = true }
+        case "event_msg":
+            guard let eventType = payload["type"] as? String else { return }
+            if lifecycleTypes.contains(eventType) {
+                summary.lastLifecycle = eventType
+                summary.lastLifecycleAt = timestamp
+                summary.waitingOpen = false
+            } else if waitingEventTypes.contains(eventType) || eventType.hasSuffix("_approval_request") {
+                summary.lastLifecycle = eventType
+                summary.lastLifecycleAt = timestamp
+                summary.waitingOpen = true
+            } else if eventType == "user_message" {
+                summary.lastUserInputAt = timestamp
+                summary.waitingOpen = false
+            } else if summary.waitingOpen, eventType != "token_count" {
+                summary.waitingOpen = false
+            }
+        case "response_item":
+            if summary.waitingOpen { summary.waitingOpen = false }
+        default:
+            break
+        }
+    }
+
+    static func parseTimestamp(_ value: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: value) { return date }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: value)
+    }
+}
