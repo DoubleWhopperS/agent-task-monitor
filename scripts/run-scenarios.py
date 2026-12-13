@@ -66,10 +66,15 @@ PERMISSION_PROMPT = "[{marker}] Use your shell tool to run the command `touch at
 
 def sha256(path):
     try:
-        with open(path, "rb") as handle:
-            return hashlib.sha256(handle.read()).hexdigest()
+        return strict_sha256(path)
     except FileNotFoundError:
         return "missing"
+
+
+def strict_sha256(path):
+    """SHA-256 of a file that must exist and be readable; raises OSError otherwise."""
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
 
 
 def iso_to_epoch(value):
@@ -84,6 +89,7 @@ class CodexHome:
         self.model = model
         self.path = None
         self.result = {}
+        self.secret_values = None
         self.source = os.path.join(HOME, ".codex", "auth.json")
 
     def __enter__(self):
@@ -91,11 +97,16 @@ class CodexHome:
         atexit.register(self.cleanup)
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, self._on_signal)
-        self.result["original_sha_start"] = sha256(self.source)
+        with open(self.source, "rb") as src:
+            data = src.read()
+        self.result["original_sha_start"] = hashlib.sha256(data).hexdigest()
+        # The values the copy holds, kept in memory for the log search: the search must not depend on
+        # the original still being readable at the end of the batch.
+        self.secret_values = string_values(data)
         copy = os.path.join(self.path, "auth.json")
         fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as out, open(self.source, "rb") as src:
-            out.write(src.read())
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
         self.result["copy_mode"] = oct(os.stat(copy).st_mode & 0o777)
         with open(os.path.join(self.path, "config.toml"), "w") as handle:
             handle.write(self._minimal_config(self.model))
@@ -133,15 +144,16 @@ class CodexHome:
         raise SystemExit(128 + signum)
 
     def cleanup(self):
-        """Compares the copy with the original, then removes the folder whatever the comparison did. A
-        comparison error is recorded (exception name only: its message would contain the home path) and
+        """Compares the copy with the original, then removes the folder whatever the comparison did. Both
+        files existed when the copy was made, so either one missing or unreadable now is a comparison
+        error: it is recorded (exception name only: its message would contain the home path) and
         printed, and main() fails the batch on it."""
         if not self.path or not os.path.exists(self.path):
             return
         copy = os.path.join(self.path, "auth.json")
         try:
-            self.result["copy_sha_end"] = sha256(copy)
-            self.result["original_sha_end"] = sha256(self.source)
+            self.result["copy_sha_end"] = strict_sha256(copy)
+            self.result["original_sha_end"] = strict_sha256(self.source)
         except Exception as error:  # noqa: BLE001 - any failure must still remove the copy below
             self.result["check_error"] = type(error).__name__
         finally:
@@ -190,14 +202,23 @@ def claude_writes(marker):
 
 
 def secret_values():
-    """String values of auth.json (only used to prove they are not in any log); None if it exists but
-    cannot be read, so that the search is reported as failed instead of passing on no values."""
+    """String values of ~/.codex/auth.json (only used to prove they are not in any log); None if it exists
+    but cannot be read, so that the search is reported as failed instead of passing on no values."""
     try:
-        with open(os.path.join(HOME, ".codex", "auth.json")) as handle:
-            data = json.load(handle)
+        with open(os.path.join(HOME, ".codex", "auth.json"), "rb") as handle:
+            data = handle.read()
     except FileNotFoundError:
         return []
-    except (OSError, ValueError):
+    except OSError:
+        return None
+    return string_values(data)
+
+
+def string_values(data):
+    """String values (12 characters or more) of a JSON document; None if it is not JSON."""
+    try:
+        document = json.loads(data)
+    except ValueError:
         return None
     found = []
 
@@ -210,7 +231,7 @@ def secret_values():
                 walk(value)
         elif isinstance(node, str) and len(node) >= 12:
             found.append(node)
-    walk(data)
+    walk(document)
     return found
 
 
@@ -656,7 +677,8 @@ def main():
         batch.safety.append((None, claude_writes(batch.marker)))
     batch_path = os.path.join(args.out_dir, f"{batch.runtime.log_prefix}-batch.md")
     # The batch log is checked too: it is rendered once to search it, then rendered again with the result.
-    values = secret_values()
+    # codex: the values of the copy, read when it was made; claude never uses the file.
+    values = batch.codex_home.secret_values if batch.codex_home else secret_values()
     if values is None:  # a failed check for codex; claude never uses the file
         batch.safety.append((False if args.runtime == "codex" else None,
                              "S.2 auth.json could not be read, so the logs could not be searched for its values"))

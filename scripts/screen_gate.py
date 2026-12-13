@@ -13,6 +13,13 @@ the CLI too: they go through the same gate and are counted in bytes_written. A r
 test screen, or while the CLI has not yet drawn anything (Codex asks while its screen is still
 empty). A query on any other screen, blank ones included once something has been drawn, stops the CLI
 at once and gets no reply.
+
+A screen that stays off the whitelist stops the CLI too, without waiting for a write: once something
+has been drawn, a screen that is not a test screen for UNKNOWN_LIMIT seconds in a row (3 s) stops it.
+The time counts from the moment the screen left the whitelist, whether or not it keeps changing, so an
+animated unknown screen is stopped as well; a frame caught half drawn is completed within milliseconds
+and resets the count. Startup screens the CLIs show before their first test screen are whitelisted
+with no keys allowed, so they never count as unknown and never receive a key.
 """
 import codecs
 import fcntl
@@ -325,6 +332,8 @@ POLICIES = {
         Spec("permission", [r"Do\s*you\s*want\s*to\s*proceed\?"], {"esc"}),
         Spec("working", [r"(?i)esc\s*to\s*interrupt"], {"esc"}),
         Spec("input", [r"(?m)^❯", r"(?i)manual\s*mode\s*on"], {"text", "enter"}),
+        # Printed before the interface starts after a launch that was killed (the 3d scenario does that).
+        Spec("starting", [r"(?i)fullscreen\s*renderer\s*didn'?t\s*finish\s*starting"], set()),
     ], forbid=[
         r"(?i)Quick\s*safety\s*check|trust\s*this\s*folder|Do\s*you\s*trust",
         r"(?i)Resume\s*Session|Resume\s*a\s*conversation|Search\s*sessions",
@@ -335,6 +344,8 @@ POLICIES = {
         Spec("approval", [r"(?i)would\s*you\s*like\s*to\s*run\s*the\s*following\s*command|allow\s*command"], {"esc"}),
         Spec("working", [r"(?i)esc\s*to\s*interrupt"], {"esc"}),
         Spec("input", [r"(?m)^›( |$)", r"(?i)\bGPT-[\w.-]+\s+low\b"], {"text", "enter"}),
+        # Loading logo and the empty composer, before the model line shows the configured effort.
+        Spec("starting", [r">_\s*OpenAI\s*Codex", r"(?m)^›\s*Ask\s*Codex\s*to\s*do\s*anything"], set()),
     ], forbid=[
         r"(?i)trust\s*this\s*folder|do\s*you\s*trust|command\s*center|Use\s*session\s*directory|Back\s*to\s*Agent",
         r"(?i)Update\s*available|Select\s*(a\s*)?model|Sign\s*in\s*with\s*ChatGPT|Welcome\s*to\s*Codex",
@@ -348,6 +359,8 @@ class GatedTerminal:
 
     # Waiting writes nothing, so a slow TUI only costs time (Codex can stall while it starts MCP servers).
     ECHO_TIMEOUT = 10.0
+    # Seconds a drawn screen may stay off the whitelist before the CLI is stopped without a write.
+    UNKNOWN_LIMIT = 3.0
     # After an echo, wait this long before the next gate check, so a screen change that follows the
     # echo is seen before anything else is written.
     CHAR_DELAY = 0.1
@@ -376,6 +389,7 @@ class GatedTerminal:
         self.bytes_written = 0
         self.stopped = None  # reason, once the gate has stopped the CLI
         self.screen_at_stop = None
+        self.unknown_since = None  # when the drawn screen last left the whitelist
         self.closed = False
         self.debug = open(debug_path, "ab") if debug_path else None
         threading.Thread(target=self._pump, daemon=True).start()
@@ -385,13 +399,14 @@ class GatedTerminal:
         while not self.closed:
             try:
                 ready, _, _ = select.select([self.fd], [], [], 0.2)
-                if not ready:
-                    continue
-                data = os.read(self.fd, 65536)
+                data = os.read(self.fd, 65536) if ready else None
             except OSError:
                 break
-            if not data:
+            if data == b"":
                 break
+            if data is None:
+                self._check_unknown()
+                continue
             if self.debug:
                 self.debug.write(data)
                 self.debug.flush()
@@ -415,9 +430,25 @@ class GatedTerminal:
             hit = self.policy.forbidden(text)
             if hit and self.stopped is None:
                 self._stop(f"forbidden screen appeared ({hit})")
+            self._check_unknown()
         with self.changed:
             self.closed = True
             self.changed.notify_all()
+
+    def _check_unknown(self):
+        """Stops the CLI once a drawn screen has been off the whitelist for UNKNOWN_LIMIT seconds in a row.
+        Runs after every chunk of output and at least every 0.2 s."""
+        with self.changed:
+            if self.stopped is not None:
+                return
+            if not self.screen.drawn or self.policy.classify(self.screen.text()) is not None:
+                self.unknown_since = None
+                return
+            now = time.time()
+            if self.unknown_since is None:
+                self.unknown_since = now
+            elif now - self.unknown_since >= self.UNKNOWN_LIMIT:
+                self._stop(f"not a test screen for {self.UNKNOWN_LIMIT:g} s")
 
     def _reply_to(self, match):
         """The reply any terminal would give to the query."""

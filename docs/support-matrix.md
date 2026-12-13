@@ -78,8 +78,8 @@
 
 ## 实测方法与隔离（PLAN v2 改动 2）
 
-- 驱动脚本 `scripts/run-scenarios.py` 每个场景在新建的、名字带运行标记的文件夹里启动 CLI。首轮提示作为命令行参数传入；之后的按键只经过画面闸门 `scripts/screen_gate.py`：每个 runtime 有一份测试画面白名单和各画面允许的按键，当前画面不在白名单里就立刻结束 CLI，不再写入任何字节；文字逐字输入，前一个字符回显、且画面仍是测试画面，才发下一个。终端查询（光标位置、设备属性、颜色、键盘模式）的回包也算写入，同样经过闸门并计入写入字节数：只在测试画面上，或 CLI 还没画出任何内容的空白画面上回复（Codex 在空白画面上发查询）；其他画面上一出现查询就结束 CLI，不回复。闸门的测试是 `python3 -m unittest scripts/test_screen_gate.py`。现有返工复测日志里的「byte(s) written」按当时的口径统计，不含这些回包；用新闸门回放这些批次的终端输出，每个 Claude 场景另有 14 字节回包、每个 Codex 场景另有 70 字节，都在白名单画面或空白的启动画面上发出。
-- Codex：`CODEX_HOME` 指向系统临时目录里新建的文件夹，里面只有一份最小配置（固定模型、低推理强度、不检查更新、TUI 的一次性提示记账）和 `~/.codex/auth.json` 的副本（权限 600）。脚本退出时删除，出错、与原文件的比较出错（例如原文件变得不可读）或收到 SIGINT/SIGTERM/SIGHUP 时也删除，副本从不写回；比较出错时该批次记为 FAIL，以非 0 退出（`python3 -m unittest scripts/test_run_scenarios.py`）。批次结束后检查真实的 `~/.codex/sessions` 和 `session_index.jsonl` 里没有运行标记。
+- 驱动脚本 `scripts/run-scenarios.py` 每个场景在新建的、名字带运行标记的文件夹里启动 CLI。首轮提示作为命令行参数传入；之后的按键只经过画面闸门 `scripts/screen_gate.py`：每个 runtime 有一份测试画面白名单和各画面允许的按键，当前画面不在白名单里就立刻结束 CLI，不再写入任何字节；文字逐字输入，前一个字符回显、且画面仍是测试画面，才发下一个。终端查询（光标位置、设备属性、颜色、键盘模式）的回包也算写入，同样经过闸门并计入写入字节数：只在测试画面上，或 CLI 还没画出任何内容的空白画面上回复（Codex 在空白画面上发查询）；其他画面上一出现查询就结束 CLI，不回复。画面画出内容后连续 3 秒不在白名单里，即使没有任何写入也结束 CLI，该场景记为失败；两个 CLI 启动时的加载画面列入白名单，但不允许任何按键。闸门的测试是 `python3 -m unittest scripts/test_screen_gate.py`。现有返工复测日志里的「byte(s) written」按当时的口径统计，不含这些回包；用新闸门回放这些批次的终端输出，每个 Claude 场景另有 14 字节回包、每个 Codex 场景另有 70 字节，都在白名单画面或空白的启动画面上发出。
+- Codex：`CODEX_HOME` 指向系统临时目录里新建的文件夹，里面只有一份最小配置（固定模型、低推理强度、不检查更新、TUI 的一次性提示记账）和 `~/.codex/auth.json` 的副本（权限 600）。脚本退出时删除，出错、与原文件的比较出错（原文件被移走或变得不可读）或收到 SIGINT/SIGTERM/SIGHUP 时也删除，副本从不写回；比较出错时该批次记为 FAIL，以非 0 退出（`python3 -m unittest scripts/test_run_scenarios.py`）。批次结束后检查真实的 `~/.codex/sessions` 和 `session_index.jsonl` 里没有运行标记。
 - Claude Code：在真实配置下运行。Claude Code 会沿用上级文件夹的信任设置，场景文件夹建在一个已经受信任的文件夹里（`--claude-trusted-parent`），所以不会出现文件夹信任框；Claude 的白名单里没有信任框，出现就停。
 - 每批前后自动记录 `~/.claude/settings.json`、`~/.codex/config.toml`、`~/.codex/hooks.json` 的完整 SHA-256，必须逐字相同，否则脚本退出码非 0。两批的值见 [codex-cli-batch.md](probe-logs/codex-cli-batch.md) 和 [claude-code-cli-batch.md](probe-logs/claude-code-cli-batch.md)。
 
