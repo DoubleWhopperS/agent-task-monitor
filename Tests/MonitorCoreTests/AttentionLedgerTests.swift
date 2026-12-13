@@ -148,4 +148,113 @@ import Testing
         #expect(loaded.attention.count == 3)
         #expect(loaded.subagents.isEmpty)
     }
+
+    // MARK: - Millisecond times across a restart (review of 4d52623)
+
+    /// A Codex turn of more than 10 s that completes at 20.900 s, its entry saved, then the app restarted with
+    /// the rollout and the codex process unchanged. `input` is the turn's only user message.
+    private func codexCardAcrossRestart(input: TimeInterval, start: TimeInterval) throws
+        -> (SyntheticCodex, SharedClock, MonitorEngine, NotificationRecorder, StateStore) {
+        let codex = try SyntheticCodex()
+        let store = temporaryStore()
+        let clock = SharedClock(syntheticBase.addingTimeInterval(start + 0.5))
+        let first = MonitorEngine(probes: ProbeSet(probes: [codex.probe(clock)]), store: store)
+        try codex.event("task_started", at: start)
+        if input < 20.9 && input > start { // a message typed during the turn
+            first.poll(now: clock.now)
+            try codex.event("user_message", at: input)
+        } else {
+            try codex.event("user_message", at: input)
+            first.poll(now: clock.now)
+        }
+        #expect(first.snapshot.running.count == 1)
+        try codex.event("task_complete", at: 20.9)
+        clock.now = syntheticBase.addingTimeInterval(21.5)
+        first.poll(now: clock.now)
+        #expect(first.snapshot.attention.count == 1)
+
+        let recorder = NotificationRecorder()
+        let second = MonitorEngine(probes: ProbeSet(probes: [codex.probe(clock)]), store: store, notify: { recorder.record($0) })
+        for _ in 0..<3 {
+            clock.advance(2)
+            second.poll(now: clock.now)
+        }
+        return (codex, clock, second, recorder, store)
+    }
+
+    @Test(arguments: [(input: 9.9, start: 9.9), (input: 20.65, start: 5.0)])
+    func codexCardCompletedAtAFractionOfASecondSurvivesRestart(input: TimeInterval, start: TimeInterval) throws {
+        let (codex, clock, engine, notes, store) = try codexCardAcrossRestart(input: input, start: start)
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        #expect(engine.snapshot.attention.count == 1, "the same completion and an earlier input are not new activity")
+        #expect(engine.snapshot.handled.isEmpty)
+        #expect(MenuBarState(snapshot: engine.snapshot) == .attention(1))
+        #expect(notes.requests.isEmpty)
+        // Control: real input after the completion still handles it.
+        try codex.event("user_message", at: 40.25)
+        clock.now = syntheticBase.addingTimeInterval(41)
+        engine.poll(now: clock.now)
+        #expect(engine.snapshot.attention.isEmpty)
+        #expect(engine.snapshot.handled.first?.handledBy == .newInput)
+    }
+
+    @Test func claudePromptWithAMillisecondStatusTimeSurvivesRestart() throws {
+        let claude = try SyntheticClaude()
+        try claude.write(pid: 5001, status: "waiting", at: 40.123)
+        let store = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        let clock = SharedClock(syntheticBase.addingTimeInterval(60))
+        let first = MonitorEngine(probes: ProbeSet(probes: [claude.probe(alive: [5001])]), store: store)
+        first.poll(now: clock.now)
+        #expect(first.snapshot.attention.count == 1)
+        let recorder = NotificationRecorder()
+        let second = MonitorEngine(probes: ProbeSet(probes: [claude.probe(alive: [5001])]), store: store, notify: { recorder.record($0) })
+        for _ in 0..<3 {
+            clock.advance(2)
+            second.poll(now: clock.now)
+        }
+        #expect(second.snapshot.attention.count == 1)
+        #expect(second.snapshot.handled.isEmpty)
+        #expect(recorder.requests.isEmpty)
+        // Control: the prompt is answered.
+        try claude.write(pid: 5001, status: "busy", at: 70.5)
+        clock.advance(2)
+        second.poll(now: clock.now)
+        #expect(second.snapshot.handled.first?.handledBy == .newInput)
+    }
+
+    @Test func datesAreKeptToTheMillisecond() throws {
+        let store = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        let completed = syntheticBase.addingTimeInterval(20.9)
+        let entry = AttentionEntry(id: "e", sessionKey: "k", cwdKey: nil, runtime: .codex, entry: .cli, project: "p",
+                                   reason: .completed, turnStartedAt: nil, statusAt: completed, enteredAt: completed, eventAt: completed)
+        store.saveLedger([entry])
+        #expect(try String(contentsOf: store.ledgerURL, encoding: .utf8).contains("2026-01-15T10:00:20.900Z"))
+        let loaded = try #require(store.loadLedger().first)
+        #expect(abs(try #require(loaded.eventAt).timeIntervalSince(completed)) < 0.0005)
+        #expect(!MonitorEngine.isLater(completed, than: try #require(loaded.statusAt)))
+        #expect(!MonitorEngine.isLater(try #require(loaded.statusAt), than: completed))
+        // A source time finer than a millisecond is stored rounded; it is still the same moment.
+        let fine = completed.addingTimeInterval(0.0004)
+        var finer = entry
+        finer.statusAt = fine
+        store.saveLedger([finer])
+        let rounded = try #require(store.loadLedger().first?.statusAt)
+        #expect(fine > rounded)
+        #expect(!MonitorEngine.isLater(fine, than: rounded))
+    }
+
+    @Test func ledgerWrittenWithWholeSecondsStillLoads() throws {
+        let store = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        try FileManager.default.createDirectory(at: store.directory, withIntermediateDirectories: true)
+        let json = """
+        {"version":1,"entries":[{"id":"e","sessionKey":"k","runtime":"codex","entry":"cli","project":"p","reason":"completed",
+        "statusAt":"2026-01-15T10:00:20Z","enteredAt":"2026-01-15T10:00:21Z","remindersSent":0}]}
+        """
+        try Data(json.utf8).write(to: store.ledgerURL)
+        let loaded = try #require(store.loadLedger().first)
+        #expect(loaded.enteredAt == syntheticBase.addingTimeInterval(21))
+    }
 }

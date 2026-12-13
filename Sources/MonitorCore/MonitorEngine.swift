@@ -261,7 +261,7 @@ public final class MonitorEngine {
     private func track(_ session: SessionObservation, key: String, previous: Tracked?, longGap: Bool, now: Date) -> Date? {
         // Input the data source recorded after the event: the user is back in the session, even before the next
         // turn's start record appears (Codex writes the message first).
-        if let open = ledger.openEntry(sessionKey: key), let input = session.lastUserInputAt, input > open.eventAt ?? open.enteredAt {
+        if let open = ledger.openEntry(sessionKey: key), let input = session.lastUserInputAt, Self.isLater(input, than: open.eventAt ?? open.enteredAt) {
             ledger.handle(id: open.id, by: .newInput, at: now)
         }
         let open = ledger.openEntry(sessionKey: key)
@@ -275,12 +275,14 @@ public final class MonitorEngine {
             if let open {
                 if open.reason != .waiting {
                     ledger.handle(id: open.id, by: .newInput, at: now) // a new turn began after the last one
-                } else if let then = open.statusAt, let current = session.statusUpdatedAt, current > then {
+                } else if let then = open.statusAt, let current = session.statusUpdatedAt, Self.isLater(current, than: then) {
                     ledger.handle(id: open.id, by: .newInput, at: now) // answered, and the next prompt came between polls
                 }
             }
             if ledger.openEntry(sessionKey: key) != nil { return mark }
-            if previous?.state == .waiting, previous?.prompt == mark { return mark }
+            if previous?.state == .waiting, let prompt = previous?.prompt, !Self.isLater(mark, than: prompt), !Self.isLater(prompt, than: mark) {
+                return mark
+            }
             let start = session.turnStartedAt
             guard start == nil || now.timeIntervalSince(start!) >= Self.shortTurn else { return nil }
             enter(session, key: key, reason: .waiting, mark: mark, eventAt: session.statusUpdatedAt ?? now, now: now)
@@ -290,7 +292,7 @@ public final class MonitorEngine {
             if let open {
                 if open.reason == .waiting {
                     ledger.handle(id: open.id, by: .newInput, at: now) // the prompt was answered
-                } else if let then = open.statusAt, let current = session.statusUpdatedAt, current > then {
+                } else if let then = open.statusAt, let current = session.statusUpdatedAt, Self.isLater(current, than: then) {
                     ledger.handle(id: open.id, by: .newInput, at: now) // a whole new turn ran between polls
                 } else {
                     return nil // the same turn
@@ -301,7 +303,7 @@ public final class MonitorEngine {
             // stayed done but its status time moved (a whole turn in between) after a gap that can hide a long turn.
             let seenRunning = previous.state == .running || previous.state == .waiting
             let turnInBetween = (previous.state == .completed || previous.state == .aborted)
-                && session.statusUpdatedAt != nil && previous.statusAt != nil && session.statusUpdatedAt! > previous.statusAt!
+                && session.statusUpdatedAt != nil && previous.statusAt != nil && Self.isLater(session.statusUpdatedAt!, than: previous.statusAt!)
             guard seenRunning || (turnInBetween && longGap) else { return nil }
             // The end is the source's completion or abort record. A vanished process leaves no end record (its
             // status time is the turn's start): the turn ended when the monitor saw it gone.
@@ -320,6 +322,12 @@ public final class MonitorEngine {
         case .idle, .unknown:
             return nil
         }
+    }
+
+    /// True when `time` is later than `other` by at least a millisecond. Times read back from the state
+    /// directory are rounded to milliseconds; a smaller difference is the same moment, not new activity.
+    static func isLater(_ time: Date, than other: Date) -> Bool {
+        time.timeIntervalSince(other) >= 0.001
     }
 
     /// The 10 s filter. The length runs from the data source's earliest timestamp of the turn to its end.

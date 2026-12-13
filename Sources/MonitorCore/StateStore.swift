@@ -25,17 +25,38 @@ public final class StateStore: @unchecked Sendable {
         var entries: [AttentionEntry]
     }
 
+    /// Dates are kept as ISO 8601 UTC with milliseconds, the precision of the data sources' own times, so a
+    /// time read back after a restart still matches the source (`MonitorEngine.isLater` allows for the rounding).
     public static func encoder(pretty: Bool = false) -> JSONEncoder {
         let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            var container = encoder.singleValueContainer()
+            try container.encode(millisecondString(date))
+        }
         encoder.outputFormatting = pretty ? [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes] : [.sortedKeys, .withoutEscapingSlashes]
         return encoder
     }
 
+    /// Reads dates with or without fractional seconds (files written before milliseconds were kept).
     public static var decoder: JSONDecoder {
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let text = try container.decode(String.self)
+            let fractional = ISO8601DateFormatter()
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = fractional.date(from: text) ?? ISO8601DateFormatter().date(from: text) { return date }
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "not an ISO 8601 date")
+        }
         return decoder
+    }
+
+    /// `2026-01-15T10:00:20.900Z`: rounded to the nearest millisecond, written digit by digit so that
+    /// formatting cannot cut a millisecond off.
+    static func millisecondString(_ date: Date) -> String {
+        let (seconds, milliseconds) = Int64((date.timeIntervalSince1970 * 1000).rounded()).quotientAndRemainder(dividingBy: 1000)
+        let whole = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(seconds)))
+        return whole.dropLast() + String(format: ".%03dZ", Int(milliseconds))
     }
 
     // MARK: - Ledger
