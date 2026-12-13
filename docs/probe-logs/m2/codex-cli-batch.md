@@ -1,11 +1,11 @@
-# Codex CLI (interactive) · batch atm-scn-1213220496d1
+# Codex CLI (interactive) · batch atm-scn-121322285cb0
 
 - runtime version: `0.167.0`; recorded 2026-12-13
 - scenarios: ac9
 
 ## Launch commands
 
-- `CODEX_HOME=<tmp>/atm-codex-home-g_gyh93i codex --ask-for-approval on-request --sandbox read-only -c projects={"<scenario dir>"={trust_level="trusted"}} <prompt>`
+- `CODEX_HOME=<tmp>/atm-codex-home-m21kts6b codex --ask-for-approval on-request --sandbox read-only -c projects={"<scenario dir>"={trust_level="trusted"}} <prompt>`
 
 ## AC4a: guarded files (SHA-256 before and after the batch)
 

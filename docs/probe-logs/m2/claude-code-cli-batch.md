@@ -1,4 +1,4 @@
-# Claude Code CLI (interactive) · batch atm-scn-121322037e41
+# Claude Code CLI (interactive) · batch atm-scn-121322271e19
 
 - runtime version: `2.1.346`; recorded 2026-12-13
 - scenarios: ac9

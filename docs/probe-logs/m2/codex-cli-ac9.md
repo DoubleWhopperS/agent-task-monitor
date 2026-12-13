@@ -10,20 +10,23 @@
 
 | row | signal | start | end | value (s) | limit | result | note |
 | :-- | :-- | :-- | :-- | --: | :-- | :-- | :-- |
-| AC9 | listed in 「等你处理」 and one more notification request | turn ended: reply visible on the screen (3a) | dump-state lists it and counts the request | 0.57 | <= 10 | pass | codex/cli, reason completed |
-| AC9 | notification requests added by the turn | before the launch | 4 s after it was listed | 1 | 1 | pass | 1 in 「等你处理」 |
-| AC9 | no longer listed in 「等你处理」 | Enter pressed in the same session | dump-state no longer lists it | 1.42 | <= 10 | pass | handled by newInput |
+| AC9 | turn length | turn start in the data source | completion in the data source | 19.224 | >= 10 | pass |  |
+| AC9 | listed in 「等你处理」 and one more notification request | turn ended: reply visible on the screen (3a) | dump-state lists it and counts the request | 0.62 | <= 10 | pass |  |
+| AC9 | the card listed | - | - | 1 card(s) | one codex/cli completed | pass | codex/cli completed |
+| AC9 | notification requests added by the turn | before the launch | 4 s after it was listed | 1 | 1 | pass | 1 first notification(s) |
+| AC9 | the card stays until the user types | listed | 4 s later, before typing | listed | listed | pass |  |
+| AC9 | no longer listed in 「等你处理」 | Enter pressed in the same session | dump-state no longer lists it | 0.86 | <= 10 | pass |  |
+| AC9 | handled by the new input | Enter pressed | handled entry | newInput | newInput, after Enter | pass | handled +0.81 s after Enter |
 
 ## Driver actions
 
-- t+3.03s dump-state before the launch: 0 in 「等你处理」, 0 notification request(s)
-- t+3.03s launched the CLI with the first prompt as an argument (no keys)
-- t+23.71s reply marker visible on the screen
-- t+23.98s turn length in the data source: 19.537 s
-- t+36.97s typed the prompt through the screen gate and pressed Enter
-- t+39.89s reply marker visible on the screen
-- t+42.92s after the second reply: 0 in 「等你处理」, 1 notification request(s) in total
-- t+43.12s closed the terminal (SIGHUP)
+- t+3.02s dump-state before the launch: 0 in 「等你处理」, 0 notification request(s)
+- t+3.02s launched the CLI with the first prompt as an argument (no keys)
+- t+25.98s reply marker visible on the screen
+- t+39.40s typed the prompt through the screen gate and pressed Enter
+- t+40.82s reply marker visible on the screen
+- t+43.86s after the second reply: 0 in 「等你处理」, 1 notification request(s) in total
+- t+44.06s closed the terminal (SIGHUP)
 
 ## Probe observations
 
@@ -31,8 +34,8 @@ lag = when the probe saw the change minus the data source's own timestamp for it
 
 | t (s) | event | session | entry (raw) | state | raw status | lag (s) | alive | turn (s) |
 | --: | :-- | :-- | :-- | :-- | :-- | --: | :-- | --: |
-| 4.56 | appeared | s1 | cli (cli) | running | task_started | 0.29 | yes | - |
-| 23.94 | change | s1 | cli (cli) | completed | task_complete | 0.13 | yes | 19.537 |
-| 37.20 | change | s1 | cli (cli) | running | task_started | 0.16 | yes | - |
-| 40.25 | change | s1 | cli (cli) | completed | task_complete | 0.27 | yes | 2.942 |
-| 43.32 | change | s1 | cli (cli) | ended | task_complete | 3.33 | no | - |
+| 7.10 | appeared | s1 | cli (cli) | running | task_started | 0.30 | yes | - |
+| 26.53 | change | s1 | cli (cli) | completed | task_complete | 0.50 | yes | 19.224 |
+| 39.84 | change | s1 | cli (cli) | running | task_started | 0.37 | yes | - |
+| 41.38 | change | s1 | cli (cli) | completed | task_complete | 0.51 | yes | 1.407 |
+| 43.94 | change | s1 | cli (cli) | ended | task_complete | 3.06 | no | - |

@@ -16,7 +16,8 @@ Isolation (PLAN v2, change 2):
   driver never answers a trust dialog: it is not a test screen.
 - Before and after the batch the SHA-256 of ~/.claude/settings.json, ~/.codex/config.toml and
   ~/.codex/hooks.json are recorded; any difference fails the batch (AC4a). The lines of the three files
-  that name the project are counted before and after (`grep -ci`); any line fails the batch (AC4b).
+  that name the project are counted before and after (`grep -ci`); any line fails the batch (AC4b). A file
+  that is missing or unreadable at either end fails both checks: there is nothing to compare.
 
 This spends a little model quota: each scenario is one or two short turns.
 
@@ -70,10 +71,17 @@ PERMISSION_PROMPT = "[{marker}] Use your shell tool to run the command `touch at
 
 
 def sha256(path):
+    """SHA-256 of a guarded file; "missing" or "unreadable" when there is none to compare (AC4a fails)."""
     try:
         return strict_sha256(path)
     except FileNotFoundError:
         return "missing"
+    except OSError:
+        return "unreadable"
+
+
+def is_hash(value):
+    return bool(re.fullmatch(r"[0-9a-f]{64}", value))
 
 
 def strict_sha256(path):
@@ -83,12 +91,15 @@ def strict_sha256(path):
 
 
 def mark_lines(path):
-    """Lines naming the project, as `grep -ci` counts them; "missing" if the file does not exist."""
+    """Lines naming the project, as `grep -ci` counts them; "missing" or "unreadable" when the file could
+    not be searched (AC4b fails)."""
     try:
         with open(path, "rb") as handle:
             return sum(1 for line in handle.read().splitlines() if PROJECT_MARK.search(line))
     except FileNotFoundError:
         return "missing"
+    except OSError:
+        return "unreadable"
 
 
 def iso_to_epoch(value):
@@ -599,8 +610,17 @@ def scenario_permission(s):
 def scenario_ac9(s):
     """AC9 (M2): end to end through the app's engine. A turn of more than 10 s ends (where 3a starts: the
     reply visible on the screen, or the data source's completion time when the screen shows none) → within
-    10 s `dump-state` lists it in 「等你处理」 and the notification log has one more request. Input once more
-    in the same session → within 10 s it is no longer listed."""
+    10 s `dump-state` lists its completion card in 「等你处理」 and the notification log has one more request.
+    The card stays until the user types again in the same session; then, within 10 s, that card leaves
+    「等你处理」, handled as new input. Each of these is a pass/fail row."""
+    runtime = {"claude": "claude-code", "codex": "codex"}[s.runtime.name]
+
+    def check(signal_name, start, end, value, limit, ok, note=""):
+        s.results.append({"row": "AC9", "signal": signal_name, "start": start, "end": end, "value": value, "limit": limit,
+                          "pass": ok, "note": note})
+        if not ok:
+            s.failed = s.failed or f"AC9 {signal_name}"
+
     monitor = Monitor(s.batch.probe, s.cwd, s.batch.probe_roots(s.cwd))
     s.header.append(f"- app engine: `atm-probe monitor --interval {MONITOR_INTERVAL:g}` with a new state folder, read with "
                     "`atm-probe dump-state --json --match-cwd <scenario dir>` every 0.25 s; a time is taken when the dump returns")
@@ -609,8 +629,8 @@ def scenario_ac9(s):
         base = monitor.dump() or {}
         before = base.get("notifications")
         s.note(f"dump-state before the launch: {len(base.get('attention', []))} in 「等你处理」, {before} notification request(s)")
-        if before is None:
-            s.failed = "dump-state unreadable before the launch"
+        if before is None or base.get("attention"):
+            s.failed = "dump-state unreadable or not empty before the launch"
             return
         launched, marker = s.launch(LONG_PROMPT)
         s.running_after(launched)
@@ -623,26 +643,42 @@ def scenario_ac9(s):
         if end is None:
             s.failed = "the turn never ended"
             return
-        s.note(f"turn length in the data source: {completed and completed.get('turnSeconds')} s")
+        turn = completed and completed.get("turnSeconds")
+        check("turn length", "turn start in the data source", "completion in the data source", turn, ">= 10",
+              turn is not None and turn >= 10)
+
         listed_at, state = monitor.until(lambda d: d["attention"] and d["notifications"] > before, max(0.0, end + 30 - time.time()))
-        entry = (state or {}).get("attention") or [{}]
         s.measure("AC9", "listed in 「等你处理」 and one more notification request", start_label, end,
-                  "dump-state lists it and counts the request", listed_at and {"_recv": listed_at}, limit=AC9_LIMIT,
-                  note=f"{entry[0].get('runtime')}/{entry[0].get('source')}, reason {entry[0].get('reason')}")
+                  "dump-state lists it and counts the request", listed_at and {"_recv": listed_at}, limit=AC9_LIMIT)
+        cards = (state or {}).get("attention") or []
+        card = cards[0] if len(cards) == 1 else {}
+        check("the card listed", "-", "-", f"{len(cards)} card(s)", f"one {runtime}/cli completed",
+              (card.get("runtime"), card.get("source"), card.get("reason")) == (runtime, "cli", "completed"),
+              note=", ".join(f"{c.get('runtime')}/{c.get('source')} {c.get('reason')}" for c in cards))
+        if not card:
+            return
         time.sleep(4)
         held = monitor.dump() or {}
         added = held.get("notifications", before) - before
-        s.results.append({"row": "AC9", "signal": "notification requests added by the turn", "start": "before the launch",
-                          "end": "4 s after it was listed", "value": added, "limit": "1", "pass": added == 1,
-                          "note": f"{len(held.get('attention', []))} in 「等你处理」"})
-        if added != 1:
-            s.failed = s.failed or f"AC9 {added} notification request(s) added"
+        first = held.get("firstNotifications", 0) - base.get("firstNotifications", 0)
+        check("notification requests added by the turn", "before the launch", "4 s after it was listed", added, "1",
+              added == 1 and first == 1, note=f"{first} first notification(s)")
+        still = any(e.get("entry") == card["entry"] for e in held.get("attention", []))
+        gone = next((e for e in held.get("handled", []) if e.get("entry") == card["entry"]), {})
+        check("the card stays until the user types", "listed", "4 s later, before typing", "listed" if still else "gone",
+              "listed", still, note="" if still else f"handled by {gone.get('handledBy')}")
+        if not still:
+            return
+
         pressed, marker2 = s.type_turn(SHORT_PROMPT)
-        left_at, state = monitor.until(lambda d: not d["attention"], 30)
-        handled = (state or {}).get("handled") or [{}]
+        left_at, state = monitor.until(lambda d: not any(e.get("entry") == card["entry"] for e in d["attention"]), 30)
+        handled = next((e for e in (state or {}).get("handled", []) if e.get("entry") == card["entry"]), {})
+        handled_at = iso_to_epoch(handled.get("handledAt"))
         s.measure("AC9", "no longer listed in 「等你处理」", "Enter pressed in the same session", pressed,
-                  "dump-state no longer lists it", left_at and {"_recv": left_at}, limit=AC9_LIMIT,
-                  note=f"handled by {handled[-1].get('handledBy')}")
+                  "dump-state no longer lists it", left_at and {"_recv": left_at}, limit=AC9_LIMIT)
+        check("handled by the new input", "Enter pressed", "handled entry", handled.get("handledBy"),
+              "newInput, after Enter", handled.get("handledBy") == "newInput" and handled_at is not None and handled_at >= pressed,
+              note="" if handled_at is None else f"handled {handled_at - pressed:+.2f} s after Enter")
         s.reply_seen(marker2, 120)
         time.sleep(MONITOR_INTERVAL + 1)
         final = monitor.dump() or {}
@@ -702,7 +738,7 @@ def render_batch(batch, version, before, after, scenario_names):
     lines += ["", "## AC4a: guarded files (SHA-256 before and after the batch)", "", "| file | before | after | same |",
               "| :-- | :-- | :-- | :-- |"]
     for path in GUARDED_FILES:
-        lines.append(f"| `{path}` | `{before[path]}` | `{after[path]}` | {'yes' if before[path] == after[path] else '**no**'} |")
+        lines.append(f"| `{path}` | `{before[path]}` | `{after[path]}` | {'yes' if is_hash(before[path]) and before[path] == after[path] else '**no**'} |")
     lines += ["", "## Safety checks", ""]
     lines += [f"- {({True: 'PASS', False: 'FAIL', None: 'INFO'})[ok]} {text}" for ok, text in batch.safety]
     lines += ["", "## Scenario results", ""]
@@ -789,9 +825,14 @@ def main():
     after = {p: sha256(os.path.expanduser(p)) for p in GUARDED_FILES}
     marks_after = {p: mark_lines(os.path.expanduser(p)) for p in GUARDED_FILES}
     print("guarded files after:", json.dumps(after, indent=1))
-    batch.safety.insert(0, (before == after, "AC4a the three guarded files are byte-for-byte identical before and after"))
+    # Every file must be hashed at both ends: a file that is missing or unreadable is no evidence.
+    unhashed = [f"{p} {value} {when}" for p in GUARDED_FILES for when, value in (("before", before[p]), ("after", after[p]))
+                if not is_hash(value)]
+    batch.safety.insert(0, (not unhashed and before == after,
+                            "AC4a the three guarded files are byte-for-byte identical before and after" if not unhashed else
+                            "AC4a a guarded file could not be hashed: " + ", ".join(unhashed)))
     counts = [marks_before[p] for p in GUARDED_FILES] + [marks_after[p] for p in GUARDED_FILES]
-    batch.safety.insert(1, (all(c in (0, "missing") for c in counts),
+    batch.safety.insert(1, (all(c == 0 for c in counts),
                             "AC4b lines naming the project (`grep -ci \"agent-task-monitor\\|AgentTaskMonitor\"`) in the three guarded files: "
                             f"before {'/'.join(map(str, counts[:3]))}, after {'/'.join(map(str, counts[3:]))}"))
 
