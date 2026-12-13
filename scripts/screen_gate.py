@@ -7,6 +7,12 @@ once and nothing more is written. Text is typed one character at a time, and the
 sent only after the previous one is echoed and the screen is still a test screen.
 
 The first prompt of a session is passed on the command line, so no key is needed to start a turn.
+
+Replies to terminal queries (cursor position, device attributes, colours, keyboard mode) are input to
+the CLI too: they go through the same gate and are counted in bytes_written. A reply is sent only on a
+test screen, or while the CLI has not yet drawn anything (Codex asks while its screen is still
+empty). A query on any other screen, blank ones included once something has been drawn, stops the CLI
+at once and gets no reply.
 """
 import codecs
 import fcntl
@@ -30,6 +36,10 @@ KEYS = {
     "up": b"\x1b[A",
     "down": b"\x1b[B",
 }
+# Terminal queries that get a reply: cursor position, primary device attributes, foreground/background
+# colour (OSC 10/11) and the kitty keyboard mode.
+QUERY = re.compile(rb"\x1b\[6n|\x1b\[0?c|\x1b\](1[01]);\?|\x1b\[\?u")
+REPLY = "reply"  # the gate's name for a query reply
 
 
 class Screen:
@@ -40,6 +50,7 @@ class Screen:
         self.rows, self.cols = rows, cols
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._pending = ""
+        self.drawn = False  # set once any visible character has been put on the screen, never reset
         self.reset()
 
     def reset(self):
@@ -79,6 +90,8 @@ class Screen:
     def _put(self, ch):
         if unicodedata.combining(ch):
             return
+        if not ch.isspace():
+            self.drawn = True
         width = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
         if self.wrap_next:
             self.x = 0
@@ -382,14 +395,19 @@ class GatedTerminal:
             if self.debug:
                 self.debug.write(data)
                 self.debug.flush()
-            self._answer_queries(data)
             with self.changed:
-                # A cursor position query is answered with the position at the point of the query.
-                parts = data.split(b"\x1b[6n")
-                for index, part in enumerate(parts):
-                    self.screen.feed(part)
-                    if index < len(parts) - 1:
-                        self._raw_write(f"\x1b[{self.screen.y + 1};{self.screen.x + 1}R".encode())
+                # Each query is gated on the screen as it is at the query, and a cursor position query is
+                # answered with the position at that point.
+                pos = 0
+                for match in QUERY.finditer(data):
+                    self.screen.feed(data[pos:match.end()])
+                    pos = match.end()
+                    if self.stopped is None:
+                        try:
+                            self._send(REPLY, self._reply_to(match))
+                        except UnsafeScreen:
+                            pass  # stopped: the CLI is killed and gets no reply
+                self.screen.feed(data[pos:])
                 self.version += 1
                 self.history.append((time.time(), self.version))
                 text = self.screen.text()
@@ -401,15 +419,16 @@ class GatedTerminal:
             self.closed = True
             self.changed.notify_all()
 
-    def _answer_queries(self, data):
-        # Replies to terminal capability queries, as any terminal sends them; only when the TUI asks,
-        # never user input, and not counted in bytes_written. Cursor position is answered in _pump.
-        if b"\x1b[c" in data or b"\x1b[0c" in data:
-            self._raw_write(b"\x1b[?62;22c")
-        for code in re.findall(rb"\x1b\](1[01]);\?", data):
-            self._raw_write(b"\x1b]" + code + b";rgb:0000/0000/0000\x1b\\")
-        if b"\x1b[?u" in data:
-            self._raw_write(b"\x1b[?0u")
+    def _reply_to(self, match):
+        """The reply any terminal would give to the query."""
+        query = match.group(0)
+        if query == b"\x1b[6n":
+            return f"\x1b[{self.screen.y + 1};{self.screen.x + 1}R".encode()
+        if query in (b"\x1b[c", b"\x1b[0c"):
+            return b"\x1b[?62;22c"
+        if query == b"\x1b[?u":
+            return b"\x1b[?0u"
+        return b"\x1b]" + match.group(1) + b";rgb:0000/0000/0000\x1b\\"
 
     def snapshot(self):
         with self.changed:
@@ -448,17 +467,18 @@ class GatedTerminal:
         return self.wait(lambda _, text: bool(regex.search(text)), timeout)
 
     # -- input side --------------------------------------------------------------------------------
-    def _raw_write(self, data):
-        try:
-            os.write(self.fd, data)
-        except OSError:
-            pass
-
     def _write(self, data):
+        """The only place that writes to the CLI; every byte written is counted."""
         if self.stopped:
             raise UnsafeScreen(self.stopped)
-        self._raw_write(data)
-        self.bytes_written += len(data)
+        rest = memoryview(data)
+        try:
+            while rest:
+                written = os.write(self.fd, rest)
+                self.bytes_written += written
+                rest = rest[written:]
+        except OSError:
+            pass  # the CLI has gone; nothing more was written
 
     def _stop(self, reason):
         self.stopped = reason
@@ -467,11 +487,17 @@ class GatedTerminal:
         self.kill_group()
 
     def _gate(self, key):
-        """The current screen must be a test screen that allows `key`; otherwise stop the CLI."""
+        """The current screen must be a test screen that allows `key`; otherwise stop the CLI. A query
+        reply is allowed on every test screen, and before the CLI has drawn anything."""
         if self.stopped:
             raise UnsafeScreen(self.stopped)
         version, text = self.snapshot()
         spec = self.policy.classify(text)
+        if key == REPLY:
+            if spec is None and self.screen.drawn:
+                self._stop("not a test screen when the CLI queried the terminal")
+                raise UnsafeScreen(self.stopped)
+            return version, text
         if spec is None:
             self._stop(f"not a test screen before sending {key}")
             raise UnsafeScreen(self.stopped)

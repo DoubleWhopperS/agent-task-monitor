@@ -1,5 +1,8 @@
 """Tests for the screen gate (PLAN v2, AC-S.4), against a fake TUI that records every byte it receives.
 
+Every byte the gate writes to the CLI's terminal is also seen at os.write, and checked against both
+bytes_written and what the fake TUI received: query replies count like keys.
+
 Run from the repository root: python3 -m unittest scripts/test_screen_gate.py
 """
 import json
@@ -9,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import screen_gate  # noqa: E402
@@ -28,6 +32,7 @@ STATIC = {
     "command-center": ["Agent command center", "", "› Ask Codex to do anything", "", "  GPT-6.2-Astra low · ~/demo"],
     "unknown": ["Welcome! Press any key to continue."],
 }
+QUERIES = [b"\x1b[6n", b"\x1b[c", b"\x1b]11;?\x1b\\", b"\x1b[?u"]  # cursor, attributes, colour, keyboard
 switched = False
 typed = ""
 
@@ -43,7 +48,24 @@ def switch():
     draw(STATIC["command-center"])
 
 if mode == "dsr":
-    os.write(1, b"\x1b[2J\x1b[10;5H\x1b[6n")  # cursor position query right after a move
+    os.write(1, b"\x1b[2J\x1b[10;5H\x1b[6n")  # blank screen: cursor position query right after a move
+elif mode == "unknown-query":  # an unknown screen and a terminal query in the same write
+    switched = True
+    os.write(1, ("\x1b[2J\x1b[H" + STATIC["unknown"][0]).encode() + QUERIES[switch_at])
+elif mode == "unknown-then-query":  # the unknown screen first, the query in a later write
+    switched = True
+    draw(STATIC["unknown"])
+    time.sleep(0.3)
+    os.write(1, QUERIES[switch_at])
+elif mode == "cleared-then-query":  # the unknown screen first, then cleared, then the query
+    switched = True
+    draw(STATIC["unknown"])
+    time.sleep(0.3)
+    os.write(1, b"\x1b[2J\x1b[H" + QUERIES[switch_at])
+elif mode == "input-query":  # a test screen, then a cursor position query
+    input_screen()
+    time.sleep(0.3)
+    os.write(1, b"\x1b[6n")
 elif mode in STATIC:
     switched = True  # the first screen is already not a test screen
     draw(STATIC[mode])
@@ -56,7 +78,7 @@ while True:
         break
     with open(record, "a") as f:
         f.write(json.dumps({"after_switch": switched, "bytes": data.hex()}) + "\n")
-    if switched:
+    if switched or mode in ("dsr", "input-query"):
         continue
     for b in data:
         ch = chr(b)
@@ -85,6 +107,16 @@ TEXT = "Reply with ATM_OK"
 
 
 class ScreenGateTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Sees every write to every file descriptor; sent_to() keeps those to the CLI's terminal.
+        cls.patcher = mock.patch.object(screen_gate.os, "write", wraps=os.write)
+        cls.spy = cls.patcher.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.patcher.stop()
+
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="atm-gate-test-")
         self.fake = os.path.join(self.dir, "fake_tui.py")
@@ -92,6 +124,7 @@ class ScreenGateTests(unittest.TestCase):
             f.write(FAKE_TUI)
         self.record = os.path.join(self.dir, "received.jsonl")
         self.terminals = []
+        self.spy.reset_mock()
 
     def tearDown(self):
         for term in self.terminals:
@@ -99,14 +132,29 @@ class ScreenGateTests(unittest.TestCase):
             term.close()
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def start(self, mode, switch_at=0, policy="codex"):
+    def launch(self, mode, switch_at=0, policy="codex"):
         env = {"PATH": os.environ.get("PATH", ""), "TERM": "xterm-256color", "HOME": self.dir}
         term = screen_gate.GatedTerminal([sys.executable, "-I", self.fake, mode, self.record, str(switch_at)],
                                          self.dir, env, screen_gate.POLICIES[policy], rows=24, cols=100)
         self.terminals.append(term)
+        return term
+
+    def start(self, mode, switch_at=0, policy="codex"):
+        term = self.launch(mode, switch_at, policy)
         self.assertTrue(term.wait(lambda _, text: bool(text.strip()), 10), "fake TUI drew nothing")
         time.sleep(0.2)
         return term
+
+    def sent_to(self, term):
+        """Bytes written to the CLI's terminal, as seen at os.write."""
+        return b"".join(bytes(c.args[1]) for c in self.spy.call_args_list if c.args and c.args[0] == term.fd)
+
+    def received_bytes(self):
+        return b"".join(bytes.fromhex(r["bytes"]) for r in self.received())
+
+    def assert_counted(self, term):
+        """bytes_written is exactly what reached the terminal."""
+        self.assertEqual(term.bytes_written, len(self.sent_to(term)))
 
     def received(self):
         if not os.path.exists(self.record):
@@ -131,6 +179,7 @@ class ScreenGateTests(unittest.TestCase):
             term.submit(TEXT)
         self.assert_stopped(term)
         self.assertEqual(term.bytes_written, 0)
+        self.assertEqual(self.sent_to(term), b"")
         self.assertEqual(self.received(), [])
 
     def test_codex_trust_dialog_at_start_gets_zero_bytes(self):
@@ -155,8 +204,9 @@ class ScreenGateTests(unittest.TestCase):
         with self.assertRaises(screen_gate.UnsafeScreen):
             term.submit(TEXT)
         self.assert_stopped(term)
-        sent = b"".join(bytes.fromhex(r["bytes"]) for r in self.received())
-        self.assertEqual(sent, TEXT.encode(), "every character, and no Enter")
+        self.assertEqual(self.received_bytes(), TEXT.encode(), "every character, and no Enter")
+        self.assertEqual(self.sent_to(term), TEXT.encode())
+        self.assert_counted(term)
         self.assertEqual(self.bytes_after_switch(), 0)
 
     # -- 3. the screen changes in the middle of typing: no byte after the change ------------------
@@ -166,7 +216,9 @@ class ScreenGateTests(unittest.TestCase):
             term.submit(TEXT)
         self.assert_stopped(term)
         self.assertEqual(self.bytes_after_switch(), 0)
-        self.assertEqual(sum(len(bytes.fromhex(r["bytes"])) for r in self.received()), 5)
+        self.assertEqual(len(self.received_bytes()), 5)
+        self.assertEqual(len(self.sent_to(term)), 5)
+        self.assert_counted(term)
 
     def test_no_byte_after_a_switch_right_after_an_echo(self):
         term = self.start("switch-after-echo", switch_at=8)
@@ -174,13 +226,16 @@ class ScreenGateTests(unittest.TestCase):
             term.submit(TEXT)
         self.assert_stopped(term)
         self.assertEqual(self.bytes_after_switch(), 0)
+        self.assertEqual(len(self.sent_to(term)), 8)
+        self.assert_counted(term)
 
     # -- the gate does not block a normal test screen ----------------------------------------------
     def test_prompt_is_typed_and_submitted_on_a_test_screen(self):
         term = self.start("ok")
         term.submit(TEXT)
-        sent = b"".join(bytes.fromhex(r["bytes"]) for r in self.received())
-        self.assertEqual(sent, TEXT.encode() + b"\r")
+        self.assertEqual(self.received_bytes(), TEXT.encode() + b"\r")
+        self.assertEqual(self.sent_to(term), TEXT.encode() + b"\r")
+        self.assert_counted(term)
         self.assertIsNone(term.stopped)
         self.assertEqual(term.classify().name, "working")
 
@@ -190,18 +245,52 @@ class ScreenGateTests(unittest.TestCase):
             term.press("ctrl-c")  # not on the input screen's list
         self.assert_stopped(term)
         self.assertEqual(self.received(), [])
+        self.assertEqual(self.sent_to(term), b"")
 
-
-    def test_cursor_position_query_is_answered_with_the_position_at_the_query(self):
-        env = {"PATH": os.environ.get("PATH", ""), "TERM": "xterm-256color", "HOME": self.dir}
-        term = screen_gate.GatedTerminal([sys.executable, "-I", self.fake, "dsr", self.record, "0"],
-                                         self.dir, env, screen_gate.POLICIES["codex"], rows=24, cols=100)
-        self.terminals.append(term)
-        deadline = time.time() + 10
+    # -- 4. terminal queries: a reply is input, gated and counted like a key --------------------------
+    def wait_received(self, timeout=10):
+        deadline = time.time() + timeout
         while not self.received() and time.time() < deadline:
             time.sleep(0.05)
-        self.assertEqual(b"".join(bytes.fromhex(r["bytes"]) for r in self.received()), b"\x1b[10;5R")
-        self.assertEqual(term.bytes_written, 0, "query replies are not user input")
+
+    def test_terminal_query_on_an_unknown_screen_gets_zero_bytes_and_the_cli_is_killed(self):
+        """The reviewer's case: an unknown screen at start that queries the terminal. Nothing is replied,
+        and the CLI is killed at the query; the same for each query the gate knows, and when the screen
+        was cleared just before the query (a blank screen counts only before anything was drawn)."""
+        queries = ["cursor position", "device attributes", "background colour", "keyboard mode"]
+        for mode in ("unknown-query", "unknown-then-query", "cleared-then-query"):
+            for index, query in enumerate(queries):
+                with self.subTest(mode=mode, query=query):
+                    self.record = os.path.join(self.dir, f"received-{mode}-{index}.jsonl")
+                    started = time.time()
+                    term = self.launch(mode, switch_at=index)
+                    deadline = time.time() + 5
+                    while term.alive() and time.time() < deadline:
+                        time.sleep(0.02)
+                    self.assertFalse(term.alive(), "the CLI must be killed (it never exits by itself)")
+                    self.assertLess(time.time() - started, 3, "killed at the query")
+                    self.assertIn("queried the terminal", term.stopped or "")
+                    time.sleep(0.3)
+                    self.assertEqual(self.received(), [], "the CLI received no byte")
+                    self.assertEqual(self.sent_to(term), b"", "no byte was written to its terminal")
+                    self.assertEqual(term.bytes_written, 0)
+
+    def test_cursor_query_on_a_blank_start_screen_is_answered_and_counted(self):
+        """Codex asks for the cursor position before it draws anything: the reply is sent and counted."""
+        term = self.launch("dsr")
+        self.wait_received()
+        self.assertEqual(self.received_bytes(), b"\x1b[10;5R", "the position at the query")
+        self.assertEqual(self.sent_to(term), b"\x1b[10;5R")
+        self.assertEqual(term.bytes_written, 7)
+        self.assertIsNone(term.stopped)
+
+    def test_cursor_query_on_a_test_screen_is_answered_and_counted(self):
+        term = self.start("input-query")
+        self.wait_received()
+        self.assertEqual(len(self.received_bytes()), term.bytes_written)
+        self.assertRegex(self.sent_to(term), rb"^\x1b\[\d+;\d+R$")
+        self.assert_counted(term)
+        self.assertIsNone(term.stopped)
 
     def test_exec_failure_does_not_return_into_the_driver(self):
         env = {"PATH": os.environ.get("PATH", ""), "TERM": "xterm-256color", "HOME": self.dir}

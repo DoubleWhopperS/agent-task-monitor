@@ -9,8 +9,8 @@ paths, prompts or replies.
 
 Isolation (PLAN v2, change 2):
 - codex runs with CODEX_HOME set to a new folder in the system temporary directory, holding a minimal
-  config and a copy of ~/.codex/auth.json (mode 600, deleted when the script exits, also on errors and
-  on SIGINT/SIGTERM/SIGHUP). The copy is never written back.
+  config and a copy of ~/.codex/auth.json (mode 600, deleted when the script exits, also on errors, when
+  the end comparison with the original fails, and on SIGINT/SIGTERM/SIGHUP). The copy is never written back.
 - claude runs in its real configuration. Scenario folders are created inside --claude-trusted-parent, a
   folder Claude Code already trusts, so that Claude inherits the trust and shows no trust dialog. The
   driver never answers a trust dialog: it is not a test screen.
@@ -133,13 +133,23 @@ class CodexHome:
         raise SystemExit(128 + signum)
 
     def cleanup(self):
+        """Compares the copy with the original, then removes the folder whatever the comparison did. A
+        comparison error is recorded (exception name only: its message would contain the home path) and
+        printed, and main() fails the batch on it."""
         if not self.path or not os.path.exists(self.path):
             return
         copy = os.path.join(self.path, "auth.json")
-        self.result["copy_sha_end"] = sha256(copy)
-        self.result["original_sha_end"] = sha256(self.source)
-        shutil.rmtree(self.path, ignore_errors=True)
-        self.result["removed"] = not os.path.exists(self.path)
+        try:
+            self.result["copy_sha_end"] = sha256(copy)
+            self.result["original_sha_end"] = sha256(self.source)
+        except Exception as error:  # noqa: BLE001 - any failure must still remove the copy below
+            self.result["check_error"] = type(error).__name__
+        finally:
+            shutil.rmtree(self.path, ignore_errors=True)
+            self.result["removed"] = not os.path.exists(self.path)
+        if "check_error" in self.result:
+            print(f"FAIL S.2 the end check of the auth.json copy failed ({self.result['check_error']}); "
+                  f"the temporary CODEX_HOME was {'removed' if self.result['removed'] else 'NOT removed'}", file=sys.stderr)
 
     def __exit__(self, *_):
         self.cleanup()
@@ -180,12 +190,15 @@ def claude_writes(marker):
 
 
 def secret_values():
-    """String values of auth.json (only used to prove they are not in any log)."""
+    """String values of auth.json (only used to prove they are not in any log); None if it exists but
+    cannot be read, so that the search is reported as failed instead of passing on no values."""
     try:
         with open(os.path.join(HOME, ".codex", "auth.json")) as handle:
             data = json.load(handle)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return []
+    except (OSError, ValueError):
+        return None
     found = []
 
     def walk(node):
@@ -628,9 +641,13 @@ def main():
                              f"{'outside' if outside else '**inside**'} the repository and the working directory"))
         batch.safety.append((r.get("removed") is True, "S.2 temporary CODEX_HOME, including the auth.json copy, removed at exit"))
         batch.safety.append(("auth.json" not in repo_status, "S.2 no auth.json in `git status --porcelain --ignored`"))
-        same = r.get("copy_sha_end") == r.get("original_sha_end")
-        batch.safety.append((True, f"S.2 auth.json copy at the end {'is identical to' if same else '**differs from**'} the original "
-                                   f"(original {'unchanged' if r.get('original_sha_start') == r.get('original_sha_end') else 'changed'} during the batch); the copy was not written back"))
+        if "check_error" in r:
+            batch.safety.append((False, f"S.2 the end check of the auth.json copy failed ({r['check_error']}); "
+                                        f"the copy was compared with nothing and not written back"))
+        else:
+            same = r.get("copy_sha_end") == r.get("original_sha_end")
+            batch.safety.append((True, f"S.2 auth.json copy at the end {'is identical to' if same else '**differs from**'} the original "
+                                       f"(original {'unchanged' if r.get('original_sha_start') == r.get('original_sha_end') else 'changed'} during the batch); the copy was not written back"))
     after = {p: sha256(os.path.expanduser(p)) for p in GUARDED_FILES}
     print("guarded files after:", json.dumps(after, indent=1))
     batch.safety.insert(0, (before == after, "AC4a the three guarded files are byte-for-byte identical before and after"))
@@ -639,15 +656,20 @@ def main():
         batch.safety.append((None, claude_writes(batch.marker)))
     batch_path = os.path.join(args.out_dir, f"{batch.runtime.log_prefix}-batch.md")
     # The batch log is checked too: it is rendered once to search it, then rendered again with the result.
-    values = [v.encode() for v in secret_values()]
-    files = written + ([os.path.join(args.debug_dir, f) for f in os.listdir(args.debug_dir)] if args.debug_dir else [])
-    contents = [render_batch(batch, version, before, after, args.scenarios).encode()]
-    for path in files:
-        with open(path, "rb") as handle:
-            contents.append(handle.read())
-    leaked = sum(v in content for content in contents for v in values)
-    batch.safety.append((leaked == 0, f"S.2 no auth.json value appears in the logs ({len(written) + 1} log file(s)"
-                                      f"{' and the debug folder' if args.debug_dir else ''} searched)"))
+    values = secret_values()
+    if values is None:  # a failed check for codex; claude never uses the file
+        batch.safety.append((False if args.runtime == "codex" else None,
+                             "S.2 auth.json could not be read, so the logs could not be searched for its values"))
+    else:
+        values = [v.encode() for v in values]
+        files = written + ([os.path.join(args.debug_dir, f) for f in os.listdir(args.debug_dir)] if args.debug_dir else [])
+        contents = [render_batch(batch, version, before, after, args.scenarios).encode()]
+        for path in files:
+            with open(path, "rb") as handle:
+                contents.append(handle.read())
+        leaked = sum(v in content for content in contents for v in values)
+        batch.safety.append((leaked == 0, f"S.2 no auth.json value appears in the logs ({len(written) + 1} log file(s)"
+                                          f"{' and the debug folder' if args.debug_dir else ''} searched)"))
     with open(batch_path, "w") as handle:
         handle.write(render_batch(batch, version, before, after, args.scenarios))
     for ok, text in batch.safety:
