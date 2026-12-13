@@ -1,0 +1,10 @@
+# 演示图清单：每行是 sha256 和路径。图片只用合成数据，由以下命令生成：
+#   swift run AgentTaskMonitor --render-demo docs/assets
+#   swift run AgentTaskMonitor --render-demo docs/assets --privacy
+7db06ab71ca1180b1c5a781db0754a33c55d795a58f5180c664b0c43a24154d6  docs/assets/menubar-attention.png
+cd398311bdfc123c997d8d56ce1e74fba876fa58fc741c9d446fcbe68f8c2413  docs/assets/menubar-idle.png
+1daaead034a4020871af5f5ac610f603db265270a10d89dc9392a7448e8b6afb  docs/assets/menubar-running.png
+cad6e2a05620656cdfc1471172adf88556a1b043973982504546b63634f255b2  docs/assets/panel-privacy.png
+0bc448c6660bef8fa84bbddd5ad130b6ffc3ffc8aa307c78d1ad1e124b5abff1  docs/assets/panel.png
+d7570829b287337730358e3e1e539e57f2aeb459595058038cb17399e20d346b  docs/assets/settings.png
+10e7e19a6933ce24e30fc2772a9d67b24ffab29e42608ff4d29379575694543f  docs/assets/status.png
