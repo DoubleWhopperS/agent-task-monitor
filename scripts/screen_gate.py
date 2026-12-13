@@ -19,7 +19,9 @@ has been drawn, a screen that is not a test screen for UNKNOWN_LIMIT seconds in 
 The time counts from the moment the screen left the whitelist, whether or not it keeps changing, so an
 animated unknown screen is stopped as well; a frame caught half drawn is completed within milliseconds
 and resets the count. Startup screens the CLIs show before their first test screen are whitelisted
-with no keys allowed, so they never count as unknown and never receive a key.
+with no keys allowed, so they never count as unknown and never receive a key; a startup screen that
+stays for STARTUP_LIMIT seconds in a row (20 s; recorded startups took up to about 6 s) stops the CLI
+too, which also covers a startup screen with something unrecognised on it.
 """
 import codecs
 import fcntl
@@ -361,6 +363,8 @@ class GatedTerminal:
     ECHO_TIMEOUT = 10.0
     # Seconds a drawn screen may stay off the whitelist before the CLI is stopped without a write.
     UNKNOWN_LIMIT = 3.0
+    # Seconds a startup screen (whitelisted, no keys allowed) may stay before the CLI is stopped.
+    STARTUP_LIMIT = 20.0
     # After an echo, wait this long before the next gate check, so a screen change that follows the
     # echo is seen before anything else is written.
     CHAR_DELAY = 0.1
@@ -389,7 +393,7 @@ class GatedTerminal:
         self.bytes_written = 0
         self.stopped = None  # reason, once the gate has stopped the CLI
         self.screen_at_stop = None
-        self.unknown_since = None  # when the drawn screen last left the whitelist
+        self.stuck = None  # ("unknown" or "startup", since when) while the screen takes no key
         self.closed = False
         self.debug = open(debug_path, "ab") if debug_path else None
         threading.Thread(target=self._pump, daemon=True).start()
@@ -436,19 +440,26 @@ class GatedTerminal:
             self.changed.notify_all()
 
     def _check_unknown(self):
-        """Stops the CLI once a drawn screen has been off the whitelist for UNKNOWN_LIMIT seconds in a row.
-        Runs after every chunk of output and at least every 0.2 s."""
+        """Stops the CLI once a drawn screen has been off the whitelist for UNKNOWN_LIMIT seconds in a row,
+        or on a startup screen for STARTUP_LIMIT seconds in a row. Runs after every chunk of output and at
+        least every 0.2 s."""
         with self.changed:
             if self.stopped is not None:
                 return
-            if not self.screen.drawn or self.policy.classify(self.screen.text()) is not None:
-                self.unknown_since = None
+            kind = None
+            if self.screen.drawn:
+                spec = self.policy.classify(self.screen.text())
+                kind = "unknown" if spec is None else ("startup" if not spec.keys else None)
+            if kind is None:
+                self.stuck = None
                 return
             now = time.time()
-            if self.unknown_since is None:
-                self.unknown_since = now
-            elif now - self.unknown_since >= self.UNKNOWN_LIMIT:
-                self._stop(f"not a test screen for {self.UNKNOWN_LIMIT:g} s")
+            if self.stuck is None or self.stuck[0] != kind:
+                self.stuck = (kind, now)
+                return
+            limit = self.UNKNOWN_LIMIT if kind == "unknown" else self.STARTUP_LIMIT
+            if now - self.stuck[1] >= limit:
+                self._stop(f"not a test screen for {limit:g} s" if kind == "unknown" else f"startup screen for {limit:g} s")
 
     def _reply_to(self, match):
         """The reply any terminal would give to the query."""

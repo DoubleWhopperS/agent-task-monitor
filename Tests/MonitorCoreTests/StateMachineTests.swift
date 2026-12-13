@@ -163,6 +163,21 @@ import Testing
         }
     }
 
+    @Test func handledPromptDoesNotComeBackAfterTheLedgerDropsIt() {
+        var clock = TestClock()
+        let (engine, notes) = makeEngine()
+        let asked = clock.now
+        engine.feed([session("a", .waiting, status: asked)], at: clock)
+        engine.markHandled(id: engine.snapshot.attention[0].id, by: .markedHandled, now: clock.now)
+        clock.advance(25 * 3600)
+        engine.feed([session("a", .waiting, status: asked)], at: clock)
+        #expect(engine.snapshot.handled.isEmpty, "dropped after a day")
+        clock.advance(2)
+        engine.feed([session("a", .waiting, status: asked)], at: clock)
+        #expect(engine.snapshot.attention.isEmpty)
+        #expect(notes.firsts == 1)
+    }
+
     // MARK: - Reminders
 
     @Test func remindersAtFifteenAndFortyFiveMinutesThenNoMore() {
@@ -259,12 +274,48 @@ import Testing
     @Test func newTurnBetweenTwoPollsLeaves() {
         let (engine, notes, entered, done) = engineWithOneEntry()
         var clock = entered
-        clock.advance(60)
+        clock.advance(2)
+        engine.feed([done], at: clock)
+        clock.advance(2)
         var again = done
-        again.statusUpdatedAt = clock.now // a short turn ran and finished between polls
+        again.statusUpdatedAt = clock.now.addingTimeInterval(-1) // a turn shorter than the poll interval
+        again.turnStartedAt = nil
         engine.feed([again], at: clock)
         #expect(engine.snapshot.handled.first?.handledBy == .newInput)
+        #expect(notes.firsts == 1, "two polls 2 s apart cannot hide a turn of 10 s")
         expectNoMoreReminders(engine, notes, clock)
+    }
+
+    @Test func wholeTurnBetweenPollsFarApartEnters() {
+        let (engine, notes, entered, done) = engineWithOneEntry()
+        var clock = entered
+        clock.advance(20 * 60) // e.g. the app was not polling
+        var again = done
+        again.turnStartedAt = nil // Claude: the start of a turn never seen busy is unknown
+        again.statusUpdatedAt = clock.now.addingTimeInterval(-60)
+        engine.feed([again], at: clock)
+        #expect(engine.snapshot.handled.first?.handledBy == .newInput)
+        #expect(engine.snapshot.attention.count == 1)
+        #expect(notes.firsts == 2)
+    }
+
+    @Test func wholeTurnBetweenPollsFarApartStillNeedsTenSeconds() {
+        var clock = TestClock()
+        let (engine, notes) = makeEngine()
+        let start = clock.now
+        engine.feed([session("a", .running, runtime: .codex, turnStart: start, status: start)], at: clock)
+        clock.advance(30)
+        engine.feed([session("a", .completed, runtime: .codex, turnStart: start, status: clock.now)], at: clock)
+        engine.markHandled(id: engine.snapshot.attention[0].id, by: .markedHandled, now: clock.now)
+        clock.advance(20 * 60)
+        let shortStart = clock.now.addingTimeInterval(-100)
+        engine.feed([session("a", .completed, runtime: .codex, turnStart: shortStart, status: shortStart.addingTimeInterval(4))], at: clock)
+        #expect(engine.snapshot.attention.isEmpty)
+        let longStart = clock.now.addingTimeInterval(-50)
+        clock.advance(20 * 60)
+        engine.feed([session("a", .completed, runtime: .codex, turnStart: longStart, status: longStart.addingTimeInterval(40))], at: clock)
+        #expect(engine.snapshot.attention.count == 1)
+        #expect(notes.firsts == 2)
     }
 
     @Test func answeredPromptLeaves() {

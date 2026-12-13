@@ -31,6 +31,8 @@ STATIC = {
                      "❯ 1. No, exit", "  2. Yes, I trust this folder", "", "  ⏸ manual mode on"],
     "command-center": ["Agent command center", "", "› Ask Codex to do anything", "", "  GPT-6.2-Astra low · ~/demo"],
     "unknown": ["Welcome! Press any key to continue."],
+    # Claude's startup notice with something unrecognised under it: it matches the startup screen.
+    "claude-renderer-stuck": ["Error: fullscreen renderer didn't finish starting", "", "Press any key to retry"],
 }
 QUERIES = [b"\x1b[6n", b"\x1b[c", b"\x1b]11;?\x1b\\", b"\x1b[?u"]  # cursor, attributes, colour, keyboard
 switched = False
@@ -336,6 +338,26 @@ class ScreenGateTests(unittest.TestCase):
         self.assert_stopped(term)
         self.assertEqual(self.received(), [])
         self.assertEqual(self.sent_to(term), b"")
+
+    def test_startup_screen_that_stays_is_stopped_within_the_startup_limit(self):
+        """A startup screen takes no key and may stay only STARTUP_LIMIT seconds (2 s here): the CLI is then
+        stopped with no byte written, also when unrecognised content shares the screen with the startup text."""
+        with mock.patch.object(screen_gate.GatedTerminal, "STARTUP_LIMIT", 2.0):
+            for mode, policy in (("codex-starting", "codex"), ("claude-renderer-stuck", "claude")):
+                with self.subTest(mode=mode):
+                    self.record = os.path.join(self.dir, f"received-{mode}.jsonl")
+                    term = self.start(mode, policy=policy)
+                    self.assertEqual(term.classify().name, "starting")
+                    shown = time.time()
+                    self.wait_dead(term, 5)
+                    elapsed = time.time() - shown
+                    self.assertFalse(term.alive(), "the CLI is killed without any write")
+                    self.assertGreater(elapsed, 1.3, "not before the limit")
+                    self.assertLess(elapsed, 3.5, "soon after the limit")
+                    self.assertIn("startup screen for 2 s", term.stopped or "")
+                    self.assertEqual(self.received(), [], "the CLI received no byte")
+                    self.assertEqual(self.sent_to(term), b"")
+                    self.assertEqual(term.bytes_written, 0)
 
     def test_cursor_query_on_a_blank_start_screen_is_answered_and_counted(self):
         """Codex asks for the cursor position before it draws anything: the reply is sent and counted."""

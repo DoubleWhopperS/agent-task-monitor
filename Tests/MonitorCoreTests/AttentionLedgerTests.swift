@@ -66,6 +66,7 @@ import Testing
         clock.advance(30 * 60)
         second.tick(now: clock.now)
         #expect(secondNotes.firsts == 0 && secondNotes.reminders == 1)
+        #expect(secondNotes.requests.first.map { $0.at.timeIntervalSince($0.enteredAt) } == TimeInterval(46 * 60), "waited time for the reminder text")
         #expect(store.loadNotifications().count == 4)
         #expect(store.loadSnapshot()?.attention.count == 1)
     }
@@ -96,6 +97,20 @@ import Testing
         second.feed([session("a", .running, turnStart: clock.now, status: clock.now)], at: clock)
         #expect(second.snapshot.handled.first?.handledBy == .newInput)
         #expect(notes.requests.isEmpty)
+    }
+
+    @Test func turnThatEndedWhileTheAppWasOffEntersAfterRestart() {
+        let store = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        var clock = TestClock()
+        let (first, _) = makeEngine(store: store)
+        enterOne(first, clock: &clock)
+        let (second, notes) = makeEngine(store: store)
+        clock.advance(30 * 60)
+        second.feed([session("a", .completed, status: clock.now.addingTimeInterval(-60))], at: clock)
+        #expect(second.snapshot.handled.first?.handledBy == .newInput)
+        #expect(second.snapshot.attention.count == 1)
+        #expect(notes.firsts == 1)
     }
 
     @Test func notificationLogHoldsNoProjectName() throws {

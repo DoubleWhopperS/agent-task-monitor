@@ -9,6 +9,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var status: StatusItemController?
     private let notifier = Notifier()
     private var runner: EngineRunner?
+    /// Keeps App Nap from stretching the 2 s poll while the app has no visible window.
+    private var activity: NSObjectProtocol?
 
     init(options: LaunchOptions) {
         self.options = options
@@ -40,6 +42,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             notifier.activate()
+            activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
+                                                             reason: "Polling agent session status")
             runner.start { snapshot in
                 Task { @MainActor in model.show(snapshot) }
             }
@@ -66,7 +70,6 @@ final class StatusItemController: NSObject {
         guard let button = item.button else { return }
         button.image = MenuBarIcon.image(for: state)
         button.title = state.title.isEmpty ? "" : " " + state.title
-        button.contentTintColor = MenuBarIcon.tint(for: state)
         button.setAccessibilityLabel(state.accessibilityLabel)
     }
 
@@ -87,16 +90,16 @@ final class StatusItemController: NSObject {
 
 enum MenuBarIcon {
     static func image(for state: MenuBarState) -> NSImage? {
-        let configuration = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+        var configuration = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+        // Waiting for the user: an orange icon. A template image takes the menu bar's own colour, and the
+        // button's tint applies to template images only, so the colour is part of the symbol.
+        if isHighlighted(state) {
+            configuration = configuration.applying(NSImage.SymbolConfiguration(paletteColors: [.systemOrange]))
+        }
         let image = NSImage(systemSymbolName: state.symbolName, accessibilityDescription: state.accessibilityLabel)?
             .withSymbolConfiguration(configuration)
-        // Waiting for the user: a coloured icon instead of the monochrome template.
         image?.isTemplate = !isHighlighted(state)
         return image
-    }
-
-    static func tint(for state: MenuBarState) -> NSColor? {
-        isHighlighted(state) ? .systemOrange : nil
     }
 
     static func isHighlighted(_ state: MenuBarState) -> Bool {

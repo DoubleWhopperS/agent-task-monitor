@@ -33,8 +33,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
         case .first:
             content.body = "\(source) 的任务等你处理"
         case .reminder:
-            let waited = request.reminder == 1 ? "15 分钟" : "45 分钟"
-            content.body = "\(source) 的任务已等 \(waited)（第 \(request.reminder) 次提醒，之后不再提醒）"
+            let waited = PanelModel.duration(request.at.timeIntervalSince(request.enteredAt))
+            let last = request.reminder >= MonitorEngine.reminderOffsets.count ? "，之后不再提醒" : ""
+            content.body = "\(source) 的任务已等 \(waited)（提醒\(last)）"
         }
         content.sound = .default
         content.categoryIdentifier = "attention"
