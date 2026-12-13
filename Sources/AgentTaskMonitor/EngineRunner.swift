@@ -56,8 +56,9 @@ final class EngineRunner: @unchecked Sendable {
         }
     }
 
-    /// Handles the entry of a clicked card and looks for the app hosting its session (a scan of the process
-    /// table, kept off the main thread). `completion` gets nil when the entry no longer exists.
+    /// A clicked card: handles its entry (a 「等你处理」 card) and looks for the app hosting its session (a scan
+    /// of the process table, and of rollouts when the place is not in memory, kept off the main thread).
+    /// `completion` gets nil when the card no longer exists.
     func openCard(id: String, completion: @escaping @Sendable (JumpTarget?) -> Void) {
         queue.async { [self] in
             guard let target = engine.openCard(id: id) else {

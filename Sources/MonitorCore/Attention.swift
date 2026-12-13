@@ -113,6 +113,12 @@ public final class AttentionLedger {
 
     /// Handled entries 「近期已处理」 shows: handled within `retention` before `now` and after the last 「清空」.
     public func shownHandled(now: Date, retention: TimeInterval) -> [AttentionEntry] {
+        Self.shownHandled(entries, clearedAt: clearedAt, now: now, retention: retention)
+    }
+
+    /// The same, for entries read from a saved ledger (`atm-probe dump-state`).
+    public static func shownHandled(_ entries: [AttentionEntry], clearedAt: Date?, now: Date,
+                                    retention: TimeInterval) -> [AttentionEntry] {
         entries.filter { entry in
             guard let handled = entry.handledAt else { return false }
             return handled >= now.addingTimeInterval(-retention) && clearedAt.map { handled > $0 } ?? true

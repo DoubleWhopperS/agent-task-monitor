@@ -102,6 +102,41 @@ public final class CodexRolloutProbe: SessionProbe {
         return [ProbeResult(runtime: .codex, source: source, status: status, sessions: sessions)]
     }
 
+    /// A session's place from its rollout, whatever its age: the `session_meta` line gives the id and the
+    /// working directory. Used for a click on a card whose session the monitor no longer has in memory
+    /// (after a restart, or idle beyond `maxAge`). A rollout is named after its session id, so only the
+    /// matching file is opened, and only its first line is read when it is not in the cache.
+    public func locate(_ runtime: Runtime, sessionKey key: String) -> SessionLocation? {
+        guard runtime == .codex else { return nil }
+        for file in rolloutFiles() {
+            let name = file.deletingPathExtension().lastPathComponent
+            guard name.count > 36, sessionKey(runtime: .codex, sessionID: String(name.suffix(36))) == key,
+                  let summary = cache[file.path]?.summary ?? Self.meta(of: file), let id = summary.id,
+                  sessionKey(runtime: .codex, sessionID: id) == key else { continue }
+            let modified = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
+            let activity = [summary.startedAt, summary.lastLifecycleAt, summary.lastUserInputAt, modified].compactMap { $0 }.max()
+            return SessionLocation(runtime: .codex, sessionID: id, cwd: summary.cwd, pid: nil, lastActivityAt: activity)
+        }
+        return nil
+    }
+
+    /// The `session_meta` (first) line of a rollout.
+    static func meta(of file: URL) -> Summary? {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        var data = Data()
+        while data.count < 4 << 20, let chunk = try? handle.read(upToCount: 64 << 10), !chunk.isEmpty {
+            if let newline = chunk.firstIndex(of: 0x0A) {
+                data.append(chunk[chunk.startIndex..<newline])
+                var summary = Summary()
+                fold(line: data, into: &summary)
+                return summary
+            }
+            data.append(chunk)
+        }
+        return nil
+    }
+
     /// Rollouts do not record a pid and are not kept open, so a session is attributed to a live `codex`
     /// process in the same working directory that started before the session's last activity. A process
     /// started later cannot have written it (e.g. a new session in the same folder after a crash).

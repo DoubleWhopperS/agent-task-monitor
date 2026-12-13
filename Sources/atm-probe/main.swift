@@ -264,7 +264,11 @@ func dumpState(_ options: Options) {
             StateRunning(runtime: $0.runtime.rawValue, source: $0.entry.rawValue, level: $0.level.rawValue, state: $0.state.rawValue,
                          since: isoString($0.since), subagents: $0.subagents)
         },
-        handled: entries.filter { !$0.isOpen }.sorted { ($0.handledAt ?? .distantPast) < ($1.handledAt ?? .distantPast) }.map(describe),
+        // What 「近期已处理」 shows: the ledger also keeps cleared and older handled entries, to stop the same
+        // turn or prompt from entering twice.
+        handled: AttentionLedger.shownHandled(entries, clearedAt: store.loadLedgerClearedAt(), now: Date(),
+                                              retention: store.loadPreferences().handledRetention)
+            .sorted { ($0.handledAt ?? .distantPast) < ($1.handledAt ?? .distantPast) }.map(describe),
         runtimes: (snapshot?.runtimes ?? []).map {
             StateRuntime(runtime: $0.runtime.rawValue, connection: $0.connection.rawValue, readLimited: $0.readLimited,
                          waiting: $0.waiting.rawValue, sessions: $0.sessions)

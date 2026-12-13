@@ -72,7 +72,8 @@ import Testing
         #expect(outcome == .activated("Terminal"))
         #expect(desk.activated == [terminal])
         #expect(desk.clipboard == nil, "nothing copied when the app comes forward")
-        #expect(asked == SessionLocation(runtime: .claudeCode, sessionID: "session-1", cwd: Self.folder, pid: 300))
+        #expect(asked == SessionLocation(runtime: .claudeCode, sessionID: "session-1", cwd: Self.folder, pid: 300,
+                                         lastActivityAt: clock.now), "the latest time the source recorded: the completion")
     }
 
     @Test func aHostThatDoesNotComeForwardFallsBackToCopying() {

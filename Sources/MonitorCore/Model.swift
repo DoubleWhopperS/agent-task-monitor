@@ -126,4 +126,12 @@ public struct ProbeResult: Sendable {
 /// Something that can be polled for the current sessions of a runtime.
 public protocol SessionProbe: AnyObject {
     func observe() -> [ProbeResult]
+    /// Where a session of `runtime` is, by its key (`sessionKey`), also when it is no longer among the
+    /// sessions `observe` returns (e.g. beyond the read window). nil when the source cannot say, and for
+    /// another runtime's sessions.
+    func locate(_ runtime: Runtime, sessionKey: String) -> SessionLocation?
+}
+
+extension SessionProbe {
+    public func locate(_ runtime: Runtime, sessionKey: String) -> SessionLocation? { nil }
 }

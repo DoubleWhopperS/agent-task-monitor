@@ -72,7 +72,7 @@ struct PanelView: View {
                 case .running:
                     SectionHeader(title: section.title, count: panel.running.count).padding(.top, 6)
                     if panel.running.isEmpty { EmptyRow(text: "没有正在运行的任务") }
-                    ForEach(panel.running) { RunningCardView(card: $0) }
+                    ForEach(panel.running) { card in RunningCardView(card: card, open: { model.openCard(card.id) }) }
                 case .handled:
                     HStack {
                         DisclosureHeader(title: section.title, count: panel.handled.count, expanded: $model.handledExpanded)
@@ -125,6 +125,7 @@ struct AttentionCardView: View {
 
 struct RunningCardView: View {
     let card: RunningCard
+    let open: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -140,6 +141,9 @@ struct RunningCardView: View {
         }
         .padding(10)
         .background(Palette.card, in: RoundedRectangle(cornerRadius: 8))
+        .contentShape(Rectangle())
+        .onTapGesture(perform: open)
+        .help("点击回到这个会话所在的终端或编辑器")
     }
 }
 

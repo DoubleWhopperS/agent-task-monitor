@@ -63,7 +63,8 @@ final class AppModel {
         }
     }
 
-    /// A click on a 「等你处理」 card: back to the session (or its place copied), and the entry is handled.
+    /// A click on a card: back to the session (or its place copied). A 「等你处理」 entry is handled; a
+    /// 「正在运行」 card stays.
     func openCard(_ id: String) {
         guard let runner else {
             handleLocally(id, by: .openedCard)

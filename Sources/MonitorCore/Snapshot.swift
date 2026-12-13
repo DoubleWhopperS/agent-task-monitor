@@ -86,6 +86,14 @@ public final class ProbeSet {
         probes.flatMap { $0.observe() }
     }
 
+    /// Where a session is, from the first source of its runtime that knows it.
+    public func locate(_ runtime: Runtime, sessionKey: String) -> SessionLocation? {
+        for probe in probes {
+            if let location = probe.locate(runtime, sessionKey: sessionKey) { return location }
+        }
+        return nil
+    }
+
     /// - Parameters:
     ///   - matchCWD: when set, only sessions whose working directory lies inside it are kept.
     ///   - now: report time; defaults to the moment all sources have been read.

@@ -231,7 +231,11 @@ public final class MonitorEngine {
                     continue
                 }
                 seen.insert(key)
-                located[key] = SessionLocation(runtime: session.runtime, sessionID: session.sessionID, cwd: session.cwd, pid: session.pid)
+                located[key] = SessionLocation(
+                    runtime: session.runtime, sessionID: session.sessionID, cwd: session.cwd, pid: session.pid,
+                    lastActivityAt: [session.startedAt, session.turnStartedAt, session.statusUpdatedAt, session.lastUserInputAt]
+                        .compactMap { $0 }.max()
+                )
                 let level = SupportLevel.of(runtime: session.runtime, entry: session.entry)
                 let previous = tracked[key]
                 let prompt = level == .full ? track(session, key: key, previous: previous, longGap: longGap, now: now) : nil
@@ -389,11 +393,14 @@ public final class MonitorEngine {
     /// Sends due reminders, drops old handled entries and refreshes the snapshot.
     public func tick(now: Date = Date()) {
         let offsets = preferences.reminderOffsets
-        let muted = preferences.isMuted(at: now)
         for entry in ledger.open {
-            let due = offsets.filter { now >= entry.enteredAt.addingTimeInterval($0) }.count
+            let dueTimes = offsets.map { entry.enteredAt.addingTimeInterval($0) }.filter { now >= $0 }
+            let due = dueTimes.count
             guard due > entry.remindersSent else { continue }
-            // Muted: the reminder is passed over, so it does not arrive late when the mute ends.
+            // A reminder that came due while muted is passed over, so it does not arrive late when the mute
+            // ends, also when the first poll after it is later (the Mac asleep, the app restarted). One that
+            // came due after the mute is sent.
+            let muted = preferences.mutedUntil.map { dueTimes[due - 1] < $0 } ?? false
             ledger.update(id: entry.id) {
                 $0.remindersSent = due
                 if !muted { $0.lastNotifiedAt = now }
@@ -416,9 +423,11 @@ public final class MonitorEngine {
         self.preferences = preferences
         store?.savePreferences(preferences)
         if offsetsChanged {
+            // Counted again on the new schedule: reminders it puts in the past count as sent, the rest are
+            // still to come (also after a longer interval, whose first one is later than one already sent).
             for entry in ledger.open {
                 let passed = preferences.reminderOffsets.filter { now >= entry.enteredAt.addingTimeInterval($0) }.count
-                if passed > entry.remindersSent { ledger.update(id: entry.id) { $0.remindersSent = passed } }
+                if passed != entry.remindersSent { ledger.update(id: entry.id) { $0.remindersSent = passed } }
             }
         }
         tick(now: now)
@@ -430,14 +439,28 @@ public final class MonitorEngine {
         rebuildSnapshot(now: now)
     }
 
-    /// A click on a 「等你处理」 card: handles the entry (`openedCard`) and returns where its session is, for
-    /// `JumpBack`. The location is nil when the monitor no longer knows it (the session ended while the app
-    /// was not running). nil when there is no such entry.
+    /// A click on a card: returns where its session is, for `JumpBack`. A 「等你处理」 entry is handled
+    /// (`openedCard`); a 「正在运行」 card stays as it is. The place comes from the last polls, otherwise from
+    /// the data source (`ProbeSet.locate`); nil when neither knows it. nil when there is no such card.
     public func openCard(id: String, now: Date = Date()) -> (location: SessionLocation?, project: String)? {
-        guard let entry = ledger.entries.first(where: { $0.id == id }) else { return nil }
-        ledger.handle(id: id, by: .openedCard, at: now)
-        rebuildSnapshot(now: now)
-        return (locations[entry.sessionKey], entry.project)
+        if let entry = ledger.entries.first(where: { $0.id == id }) {
+            ledger.handle(id: id, by: .openedCard, at: now)
+            rebuildSnapshot(now: now)
+            return (location(of: entry.sessionKey, entry.runtime), entry.project)
+        }
+        if let item = lastRunning.first(where: { $0.id == id }) {
+            return (location(of: item.id, item.runtime), item.project)
+        }
+        // A 「正在运行」 card (its id is the session key) clicked just as its session entered 「等你处理」:
+        // the same as a click on that entry's card.
+        if let entry = ledger.openEntry(sessionKey: id) {
+            return openCard(id: entry.id, now: now)
+        }
+        return nil
+    }
+
+    private func location(of key: String, _ runtime: Runtime) -> SessionLocation? {
+        locations[key] ?? probes?.locate(runtime, sessionKey: key)
     }
 
     /// The user handled an entry (「标记已处理」 or a click on the card).
