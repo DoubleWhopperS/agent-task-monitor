@@ -1,0 +1,313 @@
+import Foundation
+import Testing
+@testable import MonitorCore
+
+/// AC8: entering 「等你处理」, the 10 s filter, reminders and the four ways out, with an injected clock.
+@Suite struct StateMachineTests {
+    // MARK: - Entering after 10 s, one first notification each
+
+    @Test func completedAfterTenSecondsEntersOnceWithOneNotification() {
+        var clock = TestClock()
+        let (engine, notes) = makeEngine()
+        let start = clock.now
+        engine.feed([session("a", .running, turnStart: start, status: start)], at: clock)
+        clock.advance(12)
+        engine.feed([session("a", .completed, turnStart: start, status: clock.now)], at: clock)
+        clock.advance(2)
+        engine.feed([session("a", .completed, turnStart: start, status: clock.now.addingTimeInterval(-2))], at: clock)
+        #expect(engine.snapshot.attention.map(\.reason) == [.completed])
+        #expect(notes.firsts == 1)
+        #expect(notes.requests.first?.reason == .completed)
+    }
+
+    @Test func waitingEntersOnceTheTurnIsTenSecondsOld() {
+        var clock = TestClock()
+        let (engine, notes) = makeEngine()
+        let start = clock.now
+        engine.feed([session("a", .running, turnStart: start, status: start)], at: clock)
+        clock.advance(3)
+        engine.feed([session("a", .waiting, turnStart: start, status: clock.now)], at: clock)
+        #expect(engine.snapshot.attention.isEmpty, "3 s into the turn")
+        #expect(engine.snapshot.running.first?.state == .waiting, "shown as running, waiting, until then")
+        clock.advance(8)
+        engine.feed([session("a", .waiting, turnStart: start, status: start.addingTimeInterval(3))], at: clock)
+        clock.advance(2)
+        engine.feed([session("a", .waiting, turnStart: start, status: start.addingTimeInterval(3))], at: clock)
+        #expect(engine.snapshot.attention.map(\.reason) == [.waiting])
+        #expect(notes.firsts == 1)
+    }
+
+    @Test func abortedEntersAsAbortedNotCompleted() {
+        var clock = TestClock()
+        let (engine, notes) = makeEngine()
+        let start = clock.now
+        engine.feed([session("a", .running, turnStart: start, status: start)], at: clock)
+        clock.advance(15)
+        // A vanished process leaves its last status time (the turn start): the end is when it was seen.
+        engine.feed([session("a", .aborted, turnStart: start, status: start)], at: clock)
+        #expect(engine.snapshot.attention.map(\.reason) == [.aborted])
+        #expect(notes.requests.map(\.reason) == [.aborted])
+    }
+
+    @Test func processGoneMidTurnIsAbortedThroughTheClaudeClassifier() {
+        let state = ClaudeRegistryProbe.classify(status: "busy", startedAt: nil, statusUpdatedAt: nil, alive: false)
+        #expect(state == .aborted)
+        var clock = TestClock()
+        let (engine, _) = makeEngine()
+        let start = clock.now
+        engine.feed([session("a", .running, turnStart: start, status: start)], at: clock)
+        clock.advance(20)
+        engine.feed([session("a", state, turnStart: start, status: start)], at: clock)
+        #expect(engine.snapshot.attention.first?.reason == .aborted)
+        #expect(engine.snapshot.attention.first?.reason != .completed)
+    }
+
+    // MARK: - The 10 s filter
+
+    @Test func turnsShorterThanTenSecondsDoNotEnter() {
+        var clock = TestClock()
+        let (engine, notes) = makeEngine()
+        let start = clock.now
+        engine.feed([session("done", .running, turnStart: start, status: start),
+                     session("asked", .running, turnStart: start, status: start),
+                     session("gone", .running, turnStart: start, status: start)], at: clock)
+        clock.advance(4)
+        engine.feed([session("done", .completed, turnStart: start, status: clock.now),
+                     session("asked", .waiting, turnStart: start, status: clock.now),
+                     session("gone", .aborted, turnStart: start, status: start)], at: clock)
+        clock.advance(3)
+        engine.feed([session("done", .completed, turnStart: start, status: start.addingTimeInterval(4)),
+                     session("asked", .running, turnStart: start, status: clock.now), // answered within 10 s
+                     session("gone", .aborted, turnStart: start, status: start)], at: clock)
+        #expect(engine.snapshot.attention.isEmpty)
+        #expect(notes.requests.isEmpty)
+    }
+
+    @Test func filterStartsAtTheDataSourcesEarliestTimestamp() {
+        var clock = TestClock()
+        let (engine, _) = makeEngine()
+        let start = clock.now.addingTimeInterval(-8) // the turn began before the monitor first saw it
+        engine.feed([session("a", .running, turnStart: start, status: start)], at: clock)
+        clock.advance(3)
+        engine.feed([session("a", .completed, turnStart: start, status: clock.now)], at: clock)
+        #expect(engine.snapshot.attention.count == 1, "11 s by the data source, although seen for 3 s")
+    }
+
+    @Test func unknownTurnStartIsNotFiltered() {
+        var clock = TestClock()
+        let (engine, _) = makeEngine()
+        engine.feed([session("a", .running)], at: clock)
+        clock.advance(3)
+        engine.feed([session("a", .completed, status: clock.now)], at: clock)
+        #expect(engine.snapshot.attention.count == 1)
+    }
+
+    @Test func firstTurnOfARuntimeWithoutReliableTurnLengthIsNotFiltered() {
+        let start = Date(timeIntervalSince1970: 0)
+        let end = start.addingTimeInterval(4)
+        #expect(!MonitorEngine.passesShortTurnFilter(turnStart: start, end: end, firstTurnLengthReliable: true, hadEndedTurn: false))
+        #expect(MonitorEngine.passesShortTurnFilter(turnStart: start, end: end, firstTurnLengthReliable: false, hadEndedTurn: false))
+        #expect(!MonitorEngine.passesShortTurnFilter(turnStart: start, end: end, firstTurnLengthReliable: false, hadEndedTurn: true))
+    }
+
+    @Test func sessionFirstSeenCompletedDoesNotEnterButWaitingDoes() {
+        let clock = TestClock()
+        let (engine, _) = makeEngine()
+        engine.feed([session("old", .completed, status: clock.now.addingTimeInterval(-3600)),
+                     session("stale", .aborted, status: clock.now.addingTimeInterval(-7200)),
+                     session("asking", .waiting)], at: clock)
+        #expect(engine.snapshot.attention.map(\.reason) == [.waiting])
+    }
+
+    @Test func secondPromptInTheSameTurnEntersAgain() {
+        var clock = TestClock()
+        let (engine, notes) = makeEngine()
+        let start = clock.now
+        engine.feed([session("a", .running, turnStart: start, status: start)], at: clock)
+        clock.advance(20)
+        let firstPrompt = clock.now
+        engine.feed([session("a", .waiting, turnStart: start, status: firstPrompt)], at: clock)
+        clock.advance(10)
+        engine.feed([session("a", .running, turnStart: start, status: clock.now)], at: clock)
+        clock.advance(10)
+        engine.feed([session("a", .waiting, turnStart: start, status: clock.now)], at: clock)
+        #expect(notes.firsts == 2)
+        #expect(engine.snapshot.attention.count == 1)
+        #expect(engine.snapshot.handled.first?.handledBy == .newInput)
+    }
+
+    @Test func nextPromptBetweenTwoPollsReplacesTheAnsweredOne() {
+        var clock = TestClock()
+        let (engine, notes) = makeEngine()
+        engine.feed([session("a", .waiting, status: clock.now)], at: clock)
+        clock.advance(2)
+        engine.feed([session("a", .waiting, status: clock.now.addingTimeInterval(-1))], at: clock)
+        #expect(notes.firsts == 2)
+        #expect(engine.snapshot.attention.count == 1)
+        #expect(engine.snapshot.handled.count == 1)
+    }
+
+    @Test func handledPromptDoesNotComeBackWhileStillShown() {
+        for status in [Optional(TestClock().now), nil] {
+            var clock = TestClock()
+            let (engine, notes) = makeEngine()
+            engine.feed([session("a", .waiting, status: status)], at: clock)
+            engine.markHandled(id: engine.snapshot.attention[0].id, by: .markedHandled, now: clock.now)
+            for _ in 0..<3 {
+                clock.advance(2)
+                engine.feed([session("a", .waiting, status: status)], at: clock)
+            }
+            #expect(engine.snapshot.attention.isEmpty)
+            #expect(notes.firsts == 1)
+            #expect(engine.snapshot.running.first?.state == .waiting, "still shown as running, waiting")
+        }
+    }
+
+    // MARK: - Reminders
+
+    @Test func remindersAtFifteenAndFortyFiveMinutesThenNoMore() {
+        var clock = TestClock()
+        let (engine, notes) = makeEngine()
+        let start = clock.now
+        engine.feed([session("a", .running, turnStart: start, status: start)], at: clock)
+        clock.advance(20)
+        let done = session("a", .completed, turnStart: start, status: clock.now)
+        engine.feed([done], at: clock)
+        #expect(notes.firsts == 1 && notes.reminders == 0)
+        clock.advance(14 * 60)
+        engine.tick(now: clock.now)
+        #expect(notes.reminders == 0)
+        clock.advance(60)
+        engine.tick(now: clock.now)
+        #expect(notes.reminders == 1)
+        clock.advance(15 * 60)
+        engine.feed([done], at: clock)
+        #expect(notes.reminders == 1)
+        clock.advance(15 * 60)
+        engine.tick(now: clock.now)
+        #expect(notes.reminders == 2)
+        #expect(notes.requests.last?.reminder == 2)
+        clock.advance(6 * 3600)
+        engine.tick(now: clock.now)
+        #expect(notes.reminders == 2)
+        #expect(notes.firsts == 1)
+        #expect(engine.snapshot.attention.count == 1, "still waiting for the user")
+    }
+
+    @Test func overdueRemindersAreSentOnceNotTwiceInARow() {
+        var clock = TestClock()
+        let (engine, notes) = makeEngine()
+        engine.feed([session("a", .running)], at: clock)
+        clock.advance(20)
+        engine.feed([session("a", .completed, status: clock.now)], at: clock)
+        clock.advance(50 * 60) // e.g. the Mac slept through both reminders
+        engine.tick(now: clock.now)
+        engine.tick(now: clock.now)
+        #expect(notes.reminders == 1)
+        #expect(engine.ledger.open.first?.remindersSent == 2)
+    }
+
+    // MARK: - Four ways out, each stopping the reminders
+
+    private func engineWithOneEntry() -> (MonitorEngine, NotificationRecorder, TestClock, SessionObservation) {
+        var clock = TestClock()
+        let (engine, notes) = makeEngine()
+        let start = clock.now
+        engine.feed([session("a", .running, turnStart: start, status: start)], at: clock)
+        clock.advance(30)
+        let done = session("a", .completed, turnStart: start, status: clock.now)
+        engine.feed([done], at: clock)
+        return (engine, notes, clock, done)
+    }
+
+    private func expectNoMoreReminders(_ engine: MonitorEngine, _ notes: NotificationRecorder, _ clock: TestClock) {
+        var later = clock
+        later.advance(2 * 3600)
+        engine.tick(now: later.now)
+        #expect(notes.reminders == 0)
+        #expect(engine.snapshot.attention.isEmpty)
+    }
+
+    @Test func markedHandledLeaves() {
+        let (engine, notes, entered, _) = engineWithOneEntry()
+        var clock = entered
+        clock.advance(60)
+        engine.markHandled(id: engine.snapshot.attention[0].id, by: .markedHandled, now: clock.now)
+        #expect(engine.snapshot.handled.first?.handledBy == .markedHandled)
+        expectNoMoreReminders(engine, notes, clock)
+    }
+
+    @Test func clickedCardLeaves() {
+        let (engine, notes, entered, _) = engineWithOneEntry()
+        var clock = entered
+        clock.advance(60)
+        engine.markHandled(id: engine.snapshot.attention[0].id, by: .openedCard, now: clock.now)
+        #expect(engine.snapshot.handled.first?.handledBy == .openedCard)
+        expectNoMoreReminders(engine, notes, clock)
+    }
+
+    @Test func newInputInTheSessionLeaves() {
+        let (engine, notes, entered, _) = engineWithOneEntry()
+        var clock = entered
+        clock.advance(60)
+        engine.feed([session("a", .running, turnStart: clock.now, status: clock.now)], at: clock)
+        #expect(engine.snapshot.handled.first?.handledBy == .newInput)
+        #expect(engine.snapshot.running.count == 1, "back in 「正在运行」")
+        expectNoMoreReminders(engine, notes, clock)
+    }
+
+    @Test func newTurnBetweenTwoPollsLeaves() {
+        let (engine, notes, entered, done) = engineWithOneEntry()
+        var clock = entered
+        clock.advance(60)
+        var again = done
+        again.statusUpdatedAt = clock.now // a short turn ran and finished between polls
+        engine.feed([again], at: clock)
+        #expect(engine.snapshot.handled.first?.handledBy == .newInput)
+        expectNoMoreReminders(engine, notes, clock)
+    }
+
+    @Test func answeredPromptLeaves() {
+        var clock = TestClock()
+        let (engine, notes) = makeEngine()
+        engine.feed([session("a", .waiting)], at: clock)
+        #expect(engine.snapshot.attention.first?.reason == .waiting)
+        clock.advance(30)
+        engine.feed([session("a", .running, status: clock.now)], at: clock)
+        #expect(engine.snapshot.handled.first?.handledBy == .newInput)
+        expectNoMoreReminders(engine, notes, clock)
+    }
+
+    @Test func sessionClosedWhileIdleLeaves() {
+        let (engine, notes, entered, done) = engineWithOneEntry()
+        var clock = entered
+        clock.advance(60)
+        var closed = done
+        closed.state = .ended
+        engine.feed([closed], at: clock)
+        #expect(engine.snapshot.handled.first?.handledBy == .sessionClosed)
+        expectNoMoreReminders(engine, notes, clock)
+    }
+
+    @Test func sessionGoneFromItsSourceForTwoPollsLeaves() {
+        let (engine, notes, entered, _) = engineWithOneEntry()
+        var clock = entered
+        clock.advance(2)
+        engine.feed([], at: clock)
+        #expect(engine.snapshot.attention.count == 1, "one missing poll may be a file being rewritten")
+        clock.advance(2)
+        engine.feed([], at: clock)
+        #expect(engine.snapshot.handled.first?.handledBy == .sessionClosed)
+        expectNoMoreReminders(engine, notes, clock)
+    }
+
+    @Test func unreadableSourceDoesNotCloseItsSessions() {
+        let (engine, _, entered, _) = engineWithOneEntry()
+        var clock = entered
+        for _ in 0..<5 {
+            clock.advance(2)
+            engine.update(results: results([], status: [.claudeCode: .readLimited("format")]), now: clock.now)
+        }
+        #expect(engine.snapshot.attention.count == 1)
+    }
+}

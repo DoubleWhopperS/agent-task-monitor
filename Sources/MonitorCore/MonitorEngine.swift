@@ -1,0 +1,365 @@
+import Foundation
+
+/// A notification the engine asks for. The app shows it; every request is also logged.
+public struct NotificationRequest: Codable, Equatable, Sendable {
+    public enum Kind: String, Codable, Sendable { case first, reminder }
+    public var kind: Kind
+    /// 0 for the first notification, 1 or 2 for follow-up reminders.
+    public var reminder: Int
+    public var entryID: String
+    public var runtime: Runtime
+    public var reason: AttentionReason
+    public var project: String
+    public var at: Date
+}
+
+/// What the user did with a notification.
+public enum NotificationResponse: Sendable {
+    case opened
+    case dismissed
+}
+
+/// Connection status of a runtime on the status page. Only these five values exist.
+public enum ConnectionStatus: String, Codable, Sendable, CaseIterable {
+    case connected
+    case notInstalled
+    case needsAuthorization
+    case basicOnly
+    case unsupported
+
+    public var label: String {
+        switch self {
+        case .connected: return "已连接"
+        case .notInstalled: return "未检测到安装"
+        case .needsAuthorization: return "需授权配置"
+        case .basicOnly: return "仅基础监测"
+        case .unsupported: return "暂不支持"
+        }
+    }
+}
+
+public struct RuntimeStatus: Codable, Equatable, Identifiable, Sendable {
+    public var runtime: Runtime
+    public var connection: ConnectionStatus
+    /// A data source of the runtime exists but could not be read (format not recognised, locked database).
+    public var readLimited: Bool
+    public var waiting: WaitingDetection
+    /// Top-level sessions read from the runtime's sources (subagents not counted).
+    public var sessions: Int
+    public var note: String
+
+    public var id: Runtime { runtime }
+}
+
+/// A session in 「正在运行」.
+public struct RunningItem: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var cwdKey: String?
+    public var runtime: Runtime
+    public var entry: Entry
+    public var level: SupportLevel
+    public var project: String
+    /// `running`, or `waiting` before the turn is 10 s old.
+    public var state: SessionState
+    /// Start of the current turn (data source), or the first time the monitor saw it running.
+    public var since: Date
+    /// Latest status time in the data source.
+    public var lastActiveAt: Date?
+    /// Active subagent sessions folded into this card.
+    public var subagents: Int
+}
+
+public struct MonitorSnapshot: Codable, Equatable, Sendable {
+    public var takenAt: Date
+    public var attention: [AttentionEntry]
+    public var running: [RunningItem]
+    public var handled: [AttentionEntry]
+    public var runtimes: [RuntimeStatus]
+
+    public init(takenAt: Date, attention: [AttentionEntry], running: [RunningItem], handled: [AttentionEntry], runtimes: [RuntimeStatus]) {
+        self.takenAt = takenAt
+        self.attention = attention
+        self.running = running
+        self.handled = handled
+        self.runtimes = runtimes
+    }
+
+    public static let empty = MonitorSnapshot(takenAt: .distantPast, attention: [], running: [], handled: [], runtimes: [])
+}
+
+/// The state machine: turns probe results into the 「等你处理」 ledger, the 「正在运行」 list, notification
+/// requests and runtime statuses. Not thread-safe: call it from one thread or queue.
+///
+/// Rules (PLAN v1 AC8 with the PLAN v2 additions):
+/// - Only sessions of a `full` support level enter 「等你处理」 (see `SupportLevel`); hosted and basic
+///   sessions and subagents never do.
+/// - A turn enters when it is seen to end as completed or aborted, or while it is waiting, and it is
+///   at least `shortTurn` long. The length starts at the data source's earliest timestamp of the turn;
+///   when that is unknown the turn is not filtered.
+/// - A session first seen already completed or aborted does not enter: its end was not observed (this
+///   keeps old sessions out when the app starts). A waiting session does.
+/// - One notification when an entry is created, reminders at `reminderOffsets` after it, at most one per
+///   tick. Handling an entry stops its reminders.
+/// - An entry is handled by the user (marked, card clicked), by new input in the session (a new turn
+///   starts, or a completed session shows a later status time), or by the session closing while idle.
+public final class MonitorEngine {
+    public static let shortTurn: TimeInterval = 10
+    public static let reminderOffsets: [TimeInterval] = [15 * 60, 45 * 60]
+    public static let handledRetention: TimeInterval = 24 * 3600
+    /// Polls a session must be missing (with its runtime read normally) before it counts as closed.
+    public static let missingPollsBeforeClosed = 2
+
+    private struct Tracked {
+        var runtime: Runtime
+        var state: SessionState
+        var firstSeenActive: Date?
+        /// When the monitor first saw the current waiting period (nil when not waiting).
+        var waitingSince: Date?
+        var hadEndedTurn: Bool
+        var missing: Int
+    }
+
+    public let probes: ProbeSet?
+    public let ledger: AttentionLedger
+    private let store: StateStore?
+    private let notify: (NotificationRequest) -> Void
+    private var tracked: [String: Tracked] = [:]
+    public private(set) var snapshot = MonitorSnapshot.empty
+    private var lastRunning: [RunningItem] = []
+    private var lastRuntimes: [RuntimeStatus] = []
+
+    /// - Parameters:
+    ///   - probes: the data sources; nil when results are passed to `update(results:now:)` directly (tests).
+    ///   - store: where the ledger, notification requests and snapshot are kept; nil keeps everything in memory.
+    ///   - notify: called for every notification request, after it has been logged.
+    public init(probes: ProbeSet?, store: StateStore?, notify: @escaping (NotificationRequest) -> Void = { _ in }) {
+        self.probes = probes
+        self.store = store
+        self.notify = notify
+        self.ledger = AttentionLedger(store: store)
+        // Entries still open from before a restart: follow their sessions again, so new input, the session
+        // closing or the session being gone handles them as usual.
+        for entry in ledger.open {
+            tracked[entry.sessionKey] = Tracked(
+                runtime: entry.runtime, state: entry.reason == .waiting ? .waiting : (entry.reason == .aborted ? .aborted : .completed),
+                firstSeenActive: nil, waitingSince: entry.reason == .waiting ? entry.enteredAt : nil, hadEndedTurn: true, missing: 0
+            )
+        }
+        rebuildSnapshot(now: Date())
+    }
+
+    /// Reads every probe once and updates everything.
+    public func poll(now: Date = Date()) {
+        update(results: probes?.results() ?? [], now: now)
+    }
+
+    public func update(results: [ProbeResult], now: Date) {
+        var seen = Set<String>()
+        var running: [RunningItem] = []
+        var subagents: [String: Int] = [:]
+        // A runtime whose sources were all read normally; only there does a missing session count as closed.
+        let readable = Set(Runtime.allCases.filter { runtime in
+            let sources = results.filter { $0.runtime == runtime }
+            return !sources.isEmpty && sources.allSatisfy { $0.status == .ok }
+        })
+
+        for result in results {
+            for session in result.sessions {
+                let key = sessionKey(runtime: session.runtime, sessionID: session.sessionID)
+                let active = session.state == .running || session.state == .waiting
+                if session.isSubagent {
+                    if active, let parent = session.parentSessionID {
+                        subagents[sessionKey(runtime: session.runtime, sessionID: parent), default: 0] += 1
+                    }
+                    continue
+                }
+                seen.insert(key)
+                let level = SupportLevel.of(runtime: session.runtime, entry: session.entry)
+                let previous = tracked[key]
+                if level == .full {
+                    track(session, key: key, previous: previous, now: now)
+                }
+                let wasActive = previous.map { $0.state == .running || $0.state == .waiting } ?? false
+                let firstSeenActive = active ? (wasActive ? previous?.firstSeenActive ?? now : now) : nil
+                tracked[key] = Tracked(
+                    runtime: session.runtime, state: session.state, firstSeenActive: firstSeenActive,
+                    waitingSince: Self.waitingSince(session, previous: previous, now: now),
+                    hadEndedTurn: (previous?.hadEndedTurn ?? false) || session.state == .completed || session.state == .aborted,
+                    missing: 0
+                )
+                if active, ledger.openEntry(sessionKey: key) == nil {
+                    running.append(RunningItem(
+                        id: key, cwdKey: session.cwd.map(directoryKey), runtime: session.runtime, entry: session.entry,
+                        level: level, project: projectName(cwd: session.cwd), state: session.state,
+                        since: session.turnStartedAt ?? firstSeenActive ?? now,
+                        lastActiveAt: session.statusUpdatedAt, subagents: 0
+                    ))
+                }
+            }
+        }
+
+        for (key, entry) in tracked where !seen.contains(key) && readable.contains(entry.runtime) {
+            if entry.missing + 1 >= Self.missingPollsBeforeClosed {
+                ledger.handleOpen(sessionKey: key, by: .sessionClosed, at: now)
+                tracked[key] = nil
+            } else {
+                tracked[key]?.missing += 1
+            }
+        }
+
+        for index in running.indices {
+            running[index].subagents = subagents[running[index].id] ?? 0
+        }
+        lastRunning = running.sorted { ($0.since, $0.id) < ($1.since, $1.id) }
+        lastRuntimes = Self.statuses(results)
+        tick(now: now)
+    }
+
+    private func track(_ session: SessionObservation, key: String, previous: Tracked?, now: Date) {
+        let open = ledger.openEntry(sessionKey: key)
+        switch session.state {
+        case .running:
+            if open != nil { ledger.handleOpen(sessionKey: key, by: .newInput, at: now) }
+        case .waiting:
+            if let open {
+                if open.reason != .waiting {
+                    ledger.handle(id: open.id, by: .newInput, at: now) // a new turn began after the last one
+                } else if let then = open.statusAt, let current = session.statusUpdatedAt, current > then {
+                    ledger.handle(id: open.id, by: .newInput, at: now) // answered, and the next prompt came between polls
+                }
+            }
+            if ledger.openEntry(sessionKey: key) == nil {
+                let start = session.turnStartedAt
+                if start == nil || now.timeIntervalSince(start!) >= Self.shortTurn {
+                    // One entry per prompt: a prompt the user already handled does not come back.
+                    let mark = session.statusUpdatedAt ?? Self.waitingSince(session, previous: previous, now: now) ?? now
+                    enter(session, key: key, reason: .waiting, mark: mark, now: now)
+                }
+            }
+        case .completed, .aborted:
+            let reason: AttentionReason = session.state == .completed ? .completed : .aborted
+            if let open {
+                if open.reason == .waiting {
+                    ledger.handle(id: open.id, by: .newInput, at: now) // the prompt was answered
+                } else if let then = open.statusAt, let current = session.statusUpdatedAt, current > then {
+                    ledger.handle(id: open.id, by: .newInput, at: now) // a whole new turn ran between polls
+                    return
+                } else {
+                    return // the same turn
+                }
+            }
+            guard let previous, previous.state == .running || previous.state == .waiting else { return }
+            // A vanished process leaves the start time as its last status time: the turn ended when it was seen.
+            let end = session.state == .aborted ? now : (session.statusUpdatedAt ?? now)
+            if Self.passesShortTurnFilter(
+                turnStart: session.turnStartedAt, end: end,
+                firstTurnLengthReliable: RuntimeCapabilities.of(session.runtime).firstTurnLengthReliable,
+                hadEndedTurn: previous.hadEndedTurn
+            ) {
+                enter(session, key: key, reason: reason, mark: session.turnStartedAt ?? session.statusUpdatedAt ?? now, now: now)
+            }
+        case .ended:
+            if open != nil { ledger.handleOpen(sessionKey: key, by: .sessionClosed, at: now) }
+        case .idle, .unknown:
+            break
+        }
+    }
+
+    /// The 10 s filter. The length runs from the data source's earliest timestamp of the turn to its end.
+    /// A runtime whose first-turn length is not reliable (PLAN v2 3c) is not filtered on a session's first
+    /// turn, nor is a turn whose start is unknown.
+    static func passesShortTurnFilter(turnStart: Date?, end: Date, firstTurnLengthReliable: Bool, hadEndedTurn: Bool) -> Bool {
+        if !firstTurnLengthReliable && !hadEndedTurn { return true }
+        guard let turnStart else { return true }
+        return end.timeIntervalSince(turnStart) >= shortTurn
+    }
+
+    private static func waitingSince(_ session: SessionObservation, previous: Tracked?, now: Date) -> Date? {
+        guard session.state == .waiting else { return nil }
+        return previous?.state == .waiting ? previous?.waitingSince ?? now : now
+    }
+
+    /// `mark` identifies what the entry is about: the turn for a completed or aborted turn, the prompt for a
+    /// waiting one. An entry with the same identity is never created twice (handled ones are kept a day).
+    private func enter(_ session: SessionObservation, key: String, reason: AttentionReason, mark: Date, now: Date) {
+        let entry = AttentionEntry(
+            id: stableKey("entry", key, isoString(mark), reason.rawValue), sessionKey: key, cwdKey: session.cwd.map(directoryKey),
+            runtime: session.runtime, entry: session.entry, project: projectName(cwd: session.cwd), reason: reason,
+            turnStartedAt: session.turnStartedAt, statusAt: session.statusUpdatedAt, enteredAt: now, lastNotifiedAt: now
+        )
+        guard !ledger.contains(id: entry.id) else { return }
+        ledger.add(entry)
+        send(NotificationRequest(kind: .first, reminder: 0, entryID: entry.id, runtime: entry.runtime, reason: reason,
+                                 project: entry.project, at: now))
+    }
+
+    /// Sends due reminders, drops old handled entries and refreshes the snapshot.
+    public func tick(now: Date = Date()) {
+        for entry in ledger.open {
+            let due = Self.reminderOffsets.filter { now >= entry.enteredAt.addingTimeInterval($0) }.count
+            guard due > entry.remindersSent else { continue }
+            ledger.update(id: entry.id) {
+                $0.remindersSent = due
+                $0.lastNotifiedAt = now
+            }
+            send(NotificationRequest(kind: .reminder, reminder: due, entryID: entry.id, runtime: entry.runtime,
+                                     reason: entry.reason, project: entry.project, at: now))
+        }
+        ledger.prune(handledBefore: now.addingTimeInterval(-Self.handledRetention))
+        rebuildSnapshot(now: now)
+    }
+
+    /// The user handled an entry (「标记已处理」 or a click on the card).
+    public func markHandled(id: String, by reason: HandledReason = .markedHandled, now: Date = Date()) {
+        ledger.handle(id: id, by: reason, at: now)
+        rebuildSnapshot(now: now)
+    }
+
+    /// The user clicked or dismissed a notification. Neither handles the entry (AC6): it stays in
+    /// 「等你处理」 until it is marked, its card is clicked or the session moves on. Returns whether to
+    /// open the panel.
+    public func respond(to response: NotificationResponse, entryID: String) -> Bool {
+        response == .opened
+    }
+
+    private func send(_ request: NotificationRequest) {
+        store?.appendNotification(request)
+        notify(request)
+    }
+
+    private func rebuildSnapshot(now: Date) {
+        let openKeys = Set(ledger.open.map(\.sessionKey))
+        let next = MonitorSnapshot(
+            takenAt: now,
+            attention: ledger.open.sorted { ($0.enteredAt, $0.id) < ($1.enteredAt, $1.id) },
+            running: lastRunning.filter { !openKeys.contains($0.id) },
+            handled: ledger.entries.filter { !$0.isOpen }.sorted { ($0.handledAt ?? now) > ($1.handledAt ?? now) },
+            runtimes: lastRuntimes
+        )
+        let changed = next.attention != snapshot.attention || next.running != snapshot.running
+            || next.handled != snapshot.handled || next.runtimes != snapshot.runtimes
+        snapshot = next
+        if changed { store?.saveSnapshot(next) }
+    }
+
+    /// Status page values from one round of probe results.
+    public static func statuses(_ results: [ProbeResult]) -> [RuntimeStatus] {
+        Runtime.allCases.map { runtime in
+            let sources = results.filter { $0.runtime == runtime }
+            let capabilities = RuntimeCapabilities.of(runtime)
+            let installed = sources.contains { $0.status != .notInstalled }
+            let connection: ConnectionStatus
+            if sources.isEmpty {
+                connection = .unsupported
+            } else if !installed {
+                connection = .notInstalled
+            } else {
+                connection = runtime == .antigravity ? .basicOnly : .connected
+            }
+            let readLimited = sources.contains { if case .readLimited = $0.status { return true } else { return false } }
+            let sessions = sources.reduce(0) { $0 + $1.sessions.filter { !$0.isSubagent }.count }
+            return RuntimeStatus(runtime: runtime, connection: connection, readLimited: readLimited,
+                                 waiting: capabilities.waiting, sessions: sessions, note: capabilities.note)
+        }
+    }
+}

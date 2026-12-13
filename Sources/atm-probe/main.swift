@@ -9,6 +9,8 @@ usage:
   atm-probe survey   [--json] [root options]
   atm-probe snapshot [--json] [--match-cwd DIR] [root options]
   atm-probe watch    [--interval SEC] [--duration SEC] [--match-cwd DIR] [root options]
+  atm-probe dump-state [--json] [--match-cwd DIR] [--state-dir DIR]
+  atm-probe monitor  --state-dir DIR [--interval SEC] [--duration SEC] [root options]
 
 root options (default: the runtime's standard location under the home directory):
   --claude-root DIR  --codex-root DIR  --antigravity-cli-root DIR  --antigravity-ide-root DIR
@@ -16,6 +18,12 @@ root options (default: the runtime's standard location under the home directory)
 survey    counts sessions per source by entry, raw status and derived state
 snapshot  prints the current sessions (aliases only) once
 watch     polls and prints one JSON line per state change until --duration elapses
+dump-state  prints the app's state: 「等你处理」, 「正在运行」, recently handled entries, runtime
+          statuses and notification counts (no project names or paths). --match-cwd keeps the
+          entries of sessions whose working directory is exactly DIR. Default state directory:
+          ~/Library/Application Support/AgentTaskMonitor
+monitor   runs the app's engine without a UI, keeping its state in --state-dir, and prints one
+          JSON line per notification request until --duration elapses
 """
 
 struct Options {
@@ -24,6 +32,7 @@ struct Options {
     var matchCWD: String?
     var interval: Double = 0.5
     var duration: Double = 60
+    var stateDir: URL?
     var roots: [String: URL] = [:]
 }
 
@@ -35,6 +44,9 @@ func parse(_ arguments: [String]) -> Options? {
     while let argument = iterator.next() {
         switch argument {
         case "--json": options.json = true
+        case "--state-dir":
+            guard let value = iterator.next() else { return nil }
+            options.stateDir = URL(fileURLWithPath: value)
         case "--match-cwd": options.matchCWD = iterator.next()
         case "--interval": options.interval = Double(iterator.next() ?? "") ?? options.interval
         case "--duration": options.duration = Double(iterator.next() ?? "") ?? options.duration
@@ -189,6 +201,125 @@ func watch(_ options: Options) {
     }
 }
 
+// MARK: - App state
+
+struct StateEntry: Encodable {
+    var entry: String
+    var runtime: String
+    var source: String
+    var reason: String
+    var enteredAt: String
+    var remindersSent: Int
+    var handledBy: String?
+    var handledAt: String?
+}
+
+struct StateRunning: Encodable {
+    var runtime: String
+    var source: String
+    var level: String
+    var state: String
+    var since: String
+    var subagents: Int
+}
+
+struct StateRuntime: Encodable {
+    var runtime: String
+    var connection: String
+    var readLimited: Bool
+    var waiting: String
+    var sessions: Int
+}
+
+struct StateDump: Encodable {
+    var snapshotTakenAt: String?
+    var attention: [StateEntry]
+    var running: [StateRunning]
+    var handled: [StateEntry]
+    var runtimes: [StateRuntime]
+    var notifications: Int
+    var firstNotifications: Int
+    var reminders: Int
+}
+
+/// Entry ids are hashes; 12 hex digits are enough to tell entries apart in a dump.
+func shortID(_ id: String) -> String { String(id.prefix(12)) }
+
+func dumpState(_ options: Options) {
+    let store = StateStore(directory: options.stateDir ?? StateStore.defaultDirectory)
+    let cwdKey = options.matchCWD.map(directoryKey)
+    let entries = store.loadLedger().filter { cwdKey == nil || $0.cwdKey == cwdKey }
+    let snapshot = store.loadSnapshot()
+    let ids = Set(entries.map(\.id))
+    let notifications = store.loadNotifications().filter { cwdKey == nil || ids.contains($0.entryID) }
+    func describe(_ entry: AttentionEntry) -> StateEntry {
+        StateEntry(entry: shortID(entry.id), runtime: entry.runtime.rawValue, source: entry.entry.rawValue, reason: entry.reason.rawValue,
+                   enteredAt: isoString(entry.enteredAt), remindersSent: entry.remindersSent,
+                   handledBy: entry.handledBy?.rawValue, handledAt: entry.handledAt.map(isoString))
+    }
+    let dump = StateDump(
+        snapshotTakenAt: snapshot.map { isoString($0.takenAt) },
+        attention: entries.filter(\.isOpen).sorted { $0.enteredAt < $1.enteredAt }.map(describe),
+        running: (snapshot?.running ?? []).filter { cwdKey == nil || $0.cwdKey == cwdKey }.map {
+            StateRunning(runtime: $0.runtime.rawValue, source: $0.entry.rawValue, level: $0.level.rawValue, state: $0.state.rawValue,
+                         since: isoString($0.since), subagents: $0.subagents)
+        },
+        handled: entries.filter { !$0.isOpen }.sorted { ($0.handledAt ?? .distantPast) < ($1.handledAt ?? .distantPast) }.map(describe),
+        runtimes: (snapshot?.runtimes ?? []).map {
+            StateRuntime(runtime: $0.runtime.rawValue, connection: $0.connection.rawValue, readLimited: $0.readLimited,
+                         waiting: $0.waiting.rawValue, sessions: $0.sessions)
+        },
+        notifications: notifications.count,
+        firstNotifications: notifications.filter { $0.kind == .first }.count,
+        reminders: notifications.filter { $0.kind == .reminder }.count
+    )
+    if options.json {
+        printJSON(dump, pretty: true)
+        return
+    }
+    print("snapshot \(dump.snapshotTakenAt ?? "none")")
+    print("attention \(dump.attention.count)  running \(dump.running.count)  handled \(dump.handled.count)  notifications \(dump.notifications) (first \(dump.firstNotifications), reminders \(dump.reminders))")
+    for entry in dump.attention {
+        print("  wait \(entry.entry) \(entry.runtime)/\(entry.source) \(entry.reason) since=\(entry.enteredAt) reminders=\(entry.remindersSent)")
+    }
+    for item in dump.running {
+        print("  run  \(item.runtime)/\(item.source) \(item.level) \(item.state) since=\(item.since) subagents=\(item.subagents)")
+    }
+    for entry in dump.handled {
+        print("  done \(entry.entry) \(entry.runtime)/\(entry.source) \(entry.reason) by=\(entry.handledBy ?? "-") at=\(entry.handledAt ?? "-")")
+    }
+    for runtime in dump.runtimes {
+        print("  \(runtime.runtime): \(runtime.connection)\(runtime.readLimited ? " read-limited" : "") waiting=\(runtime.waiting) sessions=\(runtime.sessions)")
+    }
+}
+
+struct MonitorLine: Encodable {
+    var t: String
+    var kind: String
+    var reminder: Int
+    var entry: String
+    var runtime: String
+    var reason: String
+}
+
+func monitor(_ options: Options) {
+    guard let stateDir = options.stateDir else {
+        FileHandle.standardError.write(Data("monitor needs --state-dir (the app keeps its own state; do not share it)\n".utf8))
+        exit(2)
+    }
+    setvbuf(stdout, nil, _IOLBF, 0)
+    let engine = MonitorEngine(probes: makeProbes(options), store: StateStore(directory: stateDir)) { request in
+        printJSON(MonitorLine(t: isoString(request.at), kind: request.kind.rawValue, reminder: request.reminder,
+                              entry: shortID(request.entryID), runtime: request.runtime.rawValue, reason: request.reason.rawValue),
+                  pretty: false)
+    }
+    let start = Date()
+    while Date().timeIntervalSince(start) < options.duration {
+        engine.poll()
+        Thread.sleep(forTimeInterval: options.interval)
+    }
+}
+
 guard let options = parse(Array(CommandLine.arguments.dropFirst())) else {
     FileHandle.standardError.write(Data((usage + "\n").utf8))
     exit(2)
@@ -197,6 +328,8 @@ switch options.command {
 case "survey": survey(options)
 case "snapshot": snapshot(options)
 case "watch": watch(options)
+case "dump-state": dumpState(options)
+case "monitor": monitor(options)
 default:
     FileHandle.standardError.write(Data((usage + "\n").utf8))
     exit(2)

@@ -1,0 +1,96 @@
+import Foundation
+import Testing
+@testable import MonitorCore
+
+/// AC10: one runtime's missing or broken data source does not change what the others report, and the
+/// status page uses only its five values.
+@Suite struct AdapterIsolationTests {
+    let claudeProcesses = StubProcesses(alive: [1001, 1002, 1003, 1004, 1007])
+
+    private func probes(claude: URL? = nil, antigravity: URL? = nil) throws -> ProbeSet {
+        ProbeSet(probes: [
+            ClaudeRegistryProbe(root: claude ?? Fixtures.root.appendingPathComponent("claude/sessions"), processes: claudeProcesses),
+            CodexRolloutProbe(root: Fixtures.root.appendingPathComponent("codex/sessions"), maxAge: .infinity, processes: StubProcesses()),
+            AntigravityProbe(roots: [.init(url: try antigravity ?? Fixtures.antigravityRoot("cli"), entry: .cli, name: "antigravity/cli")],
+                             processes: StubProcesses()),
+        ])
+    }
+
+    private func statuses(_ set: ProbeSet) -> [Runtime: RuntimeStatus] {
+        let engine = MonitorEngine(probes: set, store: nil)
+        engine.poll(now: TestClock().now)
+        return Dictionary(uniqueKeysWithValues: engine.snapshot.runtimes.map { ($0.runtime, $0) })
+    }
+
+    private func temporaryDirectory() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("atm-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    @Test func baselineReadsEveryRuntime() throws {
+        let all = statuses(try probes())
+        #expect(all[.claudeCode]?.connection == .connected)
+        #expect(all[.codex]?.connection == .connected)
+        #expect(all[.antigravity]?.connection == .basicOnly)
+        #expect(all.values.allSatisfy { !$0.readLimited && $0.sessions > 0 })
+    }
+
+    @Test func missingRootIsNotInstalledAndOthersUnchanged() throws {
+        let baseline = statuses(try probes())
+        let missing = statuses(try probes(claude: URL(fileURLWithPath: "/nonexistent/atm-tests/sessions")))
+        #expect(missing[.claudeCode]?.connection == .notInstalled)
+        #expect(missing[.claudeCode]?.connection.label == "未检测到安装")
+        #expect(missing[.claudeCode]?.sessions == 0)
+        #expect(missing[.codex] == baseline[.codex])
+        #expect(missing[.antigravity] == baseline[.antigravity])
+    }
+
+    @Test func corruptRegistryIsReadLimitedAndOthersUnchanged() throws {
+        let baseline = statuses(try probes())
+        let broken = try temporaryDirectory()
+        try Data("{ not json".utf8).write(to: broken.appendingPathComponent("4242.json"))
+        try Data([0xff, 0x00, 0x13]).write(to: broken.appendingPathComponent("4243.json"))
+        let result = statuses(try probes(claude: broken))
+        #expect(result[.claudeCode]?.readLimited == true)
+        #expect(result[.claudeCode]?.sessions == 0)
+        #expect(result[.codex] == baseline[.codex])
+        #expect(result[.antigravity] == baseline[.antigravity])
+    }
+
+    @Test func corruptAntigravityDatabaseIsReadLimitedAndOthersUnchanged() throws {
+        let baseline = statuses(try probes())
+        let broken = try temporaryDirectory()
+        try Data(repeating: 0x5a, count: 4096).write(to: broken.appendingPathComponent("conversation_summaries.db"))
+        let result = statuses(try probes(antigravity: broken))
+        #expect(result[.antigravity]?.readLimited == true)
+        #expect(result[.antigravity]?.connection == .basicOnly)
+        #expect(result[.claudeCode] == baseline[.claudeCode])
+        #expect(result[.codex] == baseline[.codex])
+    }
+
+    @Test func brokenSourceDoesNotTouchOtherRuntimesSessions() throws {
+        let baseline = MonitorEngine(probes: try probes(), store: nil)
+        baseline.poll(now: TestClock().now)
+        let broken = try temporaryDirectory()
+        try Data("{".utf8).write(to: broken.appendingPathComponent("4242.json"))
+        let engine = MonitorEngine(probes: try probes(claude: broken), store: nil)
+        engine.poll(now: TestClock().now)
+        let others = { (snapshot: MonitorSnapshot) in snapshot.running.filter { $0.runtime != .claudeCode } }
+        #expect(others(engine.snapshot) == others(baseline.snapshot))
+    }
+
+    @Test func statusValuesAreTheFiveAllowedOnes() {
+        #expect(ConnectionStatus.allCases.map(\.label) == ["已连接", "未检测到安装", "需授权配置", "仅基础监测", "暂不支持"])
+        #expect(MonitorEngine.statuses([]).allSatisfy { $0.connection == .unsupported })
+    }
+
+    @Test func everyRuntimeSaysWhetherWaitingCanBeDetected() throws {
+        let all = statuses(try probes())
+        #expect(all[.claudeCode]?.waiting == .yes)
+        #expect(all[.codex]?.waiting == .no)
+        #expect(all[.antigravity]?.waiting == .unverified)
+        #expect(all.values.allSatisfy { $0.waiting.label.contains("等待确认") })
+        #expect(all[.antigravity]?.note.contains("不进入「等你处理」") == true)
+    }
+}
