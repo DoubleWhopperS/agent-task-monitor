@@ -12,13 +12,19 @@ public struct SessionLocation: Equatable, Sendable {
     /// The latest time the data source recorded for the session. A process started after it cannot be the
     /// session's own (e.g. another session started in the same folder later).
     public var lastActivityAt: Date?
+    /// The latest activity of each other session of the runtime in the same folder that is not known to
+    /// have ended (from the last poll). Where the source records no process, the CLIs in the folder are
+    /// trusted only when each of these sessions, and this one, can have a process of its own among them.
+    public var otherSessionsInFolder: [Date]
 
-    public init(runtime: Runtime, sessionID: String, cwd: String?, pid: Int32?, lastActivityAt: Date? = nil) {
+    public init(runtime: Runtime, sessionID: String, cwd: String?, pid: Int32?, lastActivityAt: Date? = nil,
+                otherSessionsInFolder: [Date] = []) {
         self.runtime = runtime
         self.sessionID = sessionID
         self.cwd = cwd
         self.pid = pid
         self.lastActivityAt = lastActivityAt
+        self.otherSessionsInFolder = otherSessionsInFolder
     }
 
     /// What the clipboard gets when the host app cannot be brought forward: the working directory and the
@@ -41,8 +47,9 @@ public struct HostApplication: Equatable, Sendable {
 
 /// Finds the app that hosts a session: the session's process (the one the data source records, otherwise
 /// the runtime's CLIs in the session's folder that could be it), then its parents up to the first one that
-/// is a regular app. When those processes lead to different apps (or some to none, e.g. under tmux), the
-/// session's own one cannot be told and nothing is found. `application(pid)` says whether a process is a
+/// is a regular app. Nothing is found when the session's own process cannot be told: those processes lead
+/// to different apps (or some to none, e.g. under tmux), or the sessions in the folder cannot each have a
+/// process of their own (some session's process has exited, perhaps this one's). `application(pid)` says whether a process is a
 /// regular app; the app answers it with `NSRunningApplication`. Only reads the process table.
 public struct HostLocator: Sendable {
     public static let maxDepth = 32
@@ -55,7 +62,7 @@ public struct HostLocator: Sendable {
     }
 
     public func locate(_ location: SessionLocation) -> HostApplication? {
-        let hosts = candidates(location).map(host)
+        let hosts = candidates(location).map(\.pid).map(host)
         guard let first = hosts.first, let app = first, hosts.allSatisfy({ $0 == app }) else { return nil }
         return app
     }
@@ -73,20 +80,50 @@ public struct HostLocator: Sendable {
     }
 
     /// The session's process when it is still the runtime's CLI in the session's folder (a pid kept after
-    /// the process exited may belong to another process by now), otherwise every CLI of the runtime in that
-    /// folder that had started by the session's last recorded activity.
-    func candidates(_ location: SessionLocation) -> [Int32] {
+    /// the process exited may belong to another process by now). Otherwise every CLI of the runtime in that
+    /// folder that had started by the session's last recorded activity, provided every session there not
+    /// known to have ended can have a process of its own among the folder's CLIs; if not, some session's
+    /// process has exited, perhaps this one's, and none is trusted.
+    func candidates(_ location: SessionLocation) -> [ProcessRecord] {
         let folder = location.cwd.map(canonicalPath)
-        let clis = processes.processes(matching: Self.cliNames(location.runtime)).filter { process in
-            guard let started = process.startedAt, let active = location.lastActivityAt else { return true }
-            return started <= active.addingTimeInterval(1)
-        }
+        let clis = processes.processes(matching: Self.cliNames(location.runtime))
         if let pid = location.pid, let process = clis.first(where: { $0.pid == pid }),
+           Self.could(process, host: location.lastActivityAt),
            folder == nil || process.cwd.map(canonicalPath) == folder {
-            return [pid]
+            return [process]
         }
         guard let folder else { return [] }
-        return clis.filter { $0.cwd.map(canonicalPath) == folder }.map(\.pid)
+        let inFolder = clis.filter { $0.cwd.map(canonicalPath) == folder }
+        let sessions = [location.lastActivityAt] + location.otherSessionsInFolder.map { Optional($0) }
+        guard Self.eachHasItsOwnProcess(sessions, among: inFolder) else { return [] }
+        return inFolder.filter { Self.could($0, host: location.lastActivityAt) }
+    }
+
+    /// Whether every session (by its last activity) can be given a different process that could host it
+    /// (a bipartite matching, by augmenting paths; folders hold a handful of sessions).
+    static func eachHasItsOwnProcess(_ sessions: [Date?], among processes: [ProcessRecord]) -> Bool {
+        guard sessions.count <= processes.count else { return false }
+        var owner = [Int?](repeating: nil, count: processes.count)
+        func assign(_ session: Int, _ tried: inout [Bool]) -> Bool {
+            for index in processes.indices where !tried[index] && could(processes[index], host: sessions[session]) {
+                tried[index] = true
+                if let other = owner[index], !assign(other, &tried) { continue }
+                owner[index] = session
+                return true
+            }
+            return false
+        }
+        for session in sessions.indices {
+            var tried = [Bool](repeating: false, count: processes.count)
+            if !assign(session, &tried) { return false }
+        }
+        return true
+    }
+
+    /// A process can host a session only if it had started by the session's last recorded activity.
+    static func could(_ process: ProcessRecord, host lastActivity: Date?) -> Bool {
+        guard let started = process.startedAt, let lastActivity else { return true }
+        return started <= lastActivity.addingTimeInterval(1)
     }
 
     /// Process names of each runtime's CLI. Claude Code's native install runs a file named after its

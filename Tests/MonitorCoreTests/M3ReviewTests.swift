@@ -71,22 +71,45 @@ import Testing
         #expect(notes.reminders == 0)
     }
 
-    @Test func aLongerIntervalStillRemindsOnTheNewSchedule() {
+    /// R7b: the interval can change, but one entry gets at most two reminders, also across a restart.
+    @Test(arguments: [false, true])
+    func aChangedIntervalNeverGivesAnEntryMoreThanTwoReminders(restart: Bool) {
+        var clock = TestClock()
+        let store = temporaryStore()
+        let (engine, notes) = makeEngine(store: store)
+        let done = enterOne(engine, &clock)
+        let entered = clock.now
+        clock.now = entered.addingTimeInterval(16 * 60)
+        engine.feed([done], at: clock)
+        #expect(notes.requests.filter { $0.kind == .reminder }.map(\.reminder) == [1], "the 15 minute reminder")
+        clock.now = entered.addingTimeInterval(17 * 60)
+        engine.setPreferences(settings { $0.reminderIntervalMinutes = 60 }, now: clock.now)
+        let (polled, after) = restart ? makeEngine(store: store) : (engine, notes)
+        for minute in [61, 181, 600, 2000] {
+            clock.now = entered.addingTimeInterval(TimeInterval(minute) * 60)
+            polled.feed([done], at: clock)
+            #expect(polled.snapshot.attention.count == 1)
+        }
+        // Without a restart `after` also holds the 15 minute reminder; after one, that is in the old engine's.
+        let sent = after.reminders + (restart ? 1 : 0)
+        #expect(sent == 2, "two in all: the 15 minute one, then the new schedule's second at 180 minutes")
+        #expect(after.requests.last.map { $0.at.timeIntervalSince(entered) } == TimeInterval(181 * 60))
+        #expect(store.loadLedger().first?.remindersSent == 2)
+    }
+
+    @Test func switchingIntervalsBackAndForthStillStopsAtTwo() {
         var clock = TestClock()
         let (engine, notes) = makeEngine()
         let done = enterOne(engine, &clock)
         let entered = clock.now
-        clock.now = entered.addingTimeInterval(15 * 60)
+        for (minute, interval) in [(6, 5), (20, 60), (21, 5), (70, 30), (71, 10)] {
+            clock.now = entered.addingTimeInterval(TimeInterval(minute) * 60)
+            engine.feed([done], at: clock)
+            engine.setPreferences(settings { $0.reminderIntervalMinutes = interval }, now: clock.now)
+        }
+        clock.now = entered.addingTimeInterval(24 * 3600)
         engine.feed([done], at: clock)
-        #expect(notes.reminders == 1, "the 15 minute reminder")
-        clock.now = entered.addingTimeInterval(20 * 60)
-        engine.setPreferences(settings { $0.reminderIntervalMinutes = 60 }, now: clock.now)
-        clock.now = entered.addingTimeInterval(60 * 60)
-        engine.feed([done], at: clock)
-        #expect(notes.reminders == 2, "the new schedule's first reminder at 60 minutes is not swallowed")
-        clock.now = entered.addingTimeInterval(180 * 60)
-        engine.feed([done], at: clock)
-        #expect(notes.reminders == 3, "and its second at 180 minutes")
+        #expect(notes.reminders <= 2)
     }
 
     // MARK: - dump-state lists what 「近期已处理」 shows
@@ -178,6 +201,77 @@ import Testing
         let shared = JumpBackTests.ProcessTree(alive: [4242, 5000], records: codex.processes.records,
                                                parents: [4242: 200, 200: 100, 5000: 210, 210: 100])
         #expect(HostLocator(processes: shared, application: { Self.apps[$0] }).locate(location)?.name == "Terminal")
+    }
+
+    /// Writes another session's rollout in `codex`'s folder: `session_meta` at `start`, then `events`.
+    private func otherRollout(_ codex: SyntheticCodex, id: Int, start: TimeInterval, events: [(String, TimeInterval)]) throws {
+        let line = { (seconds: TimeInterval, type: String, payload: String) in
+            "{\"timestamp\":\"\(SyntheticCodex.stamp(seconds))\",\"type\":\"\(type)\",\"payload\":\(payload)}\n"
+        }
+        var text = line(start, "session_meta", "{\"id\":\"\(uuid(id))\",\"timestamp\":\"\(SyntheticCodex.stamp(start))\","
+                        + "\"cwd\":\"\(SyntheticCodex.cwd)\",\"originator\":\"codex_cli_rs\",\"source\":\"cli\"}")
+        for (type, seconds) in events { text += line(seconds, "event_msg", "{\"type\":\"\(type)\"}") }
+        try Data(text.utf8).write(to: codex.root.appendingPathComponent("2026/01/15/rollout-2026-01-15T09-58-00-\(uuid(id)).jsonl"))
+    }
+
+    /// B runs in an editor (pid 5000) and started first; A (pid 4242, Terminal) completes, then its CLI exits.
+    @Test(arguments: [false, true])
+    func whenTheSessionsOwnProcessHasExitedAnotherSessionsAppIsNotUsed(restart: Bool) throws {
+        let codex = try SyntheticCodex()
+        codex.processes.records.append(ProcessRecord(pid: 5000, name: "codex", cwd: SyntheticCodex.cwd,
+                                                     startedAt: syntheticBase.addingTimeInterval(-120)))
+        try otherRollout(codex, id: 902, start: -110, events: [("task_started", -100)])
+        let clock = SharedClock(syntheticBase)
+        let store = temporaryStore()
+        var engine = MonitorEngine(probes: ProbeSet(probes: [codex.probe(clock)]), store: store)
+        let id = try completeCodexTurn(codex, engine, clock)
+        codex.processes.records.removeAll { $0.pid == 4242 }
+        clock.now = syntheticBase.addingTimeInterval(40)
+        if restart { engine = MonitorEngine(probes: ProbeSet(probes: [codex.probe(clock)]), store: store) }
+        engine.poll(now: clock.now)
+        #expect(engine.snapshot.attention.map(\.id) == [id])
+        let target = try #require(engine.openCard(id: id, now: clock.now))
+        let location = try #require(target.location)
+        #expect(location.otherSessionsInFolder.count == 1, "B")
+        let tree = JumpBackTests.ProcessTree(alive: [5000], records: codex.processes.records, parents: [5000: 610, 610: 600])
+        let desk = JumpBackTests.Desk()
+        let outcome = JumpBack.perform(location: location, project: target.project,
+                                       locate: HostLocator(processes: tree, application: { Self.apps[$0] }).locate,
+                                       activate: desk.activate, copy: desk.copy)
+        #expect(outcome == .copied)
+        #expect(desk.activated.isEmpty, "B's editor is not brought forward")
+        #expect(desk.clipboard == "\(SyntheticCodex.cwd)\n\(uuid(901))")
+        #expect(engine.snapshot.handled.map(\.handledBy) == [.openedCard])
+    }
+
+    /// A's CLI still runs; B starts later in the same folder from an editor, with its own process and rollout.
+    @Test func anotherSessionWithItsOwnProcessDoesNotHideTheHost() throws {
+        let codex = try SyntheticCodex()
+        let clock = SharedClock(syntheticBase)
+        let (engine, _) = makeEngine([codex.probe(clock)])
+        let id = try completeCodexTurn(codex, engine, clock)
+        codex.processes.records.append(ProcessRecord(pid: 5000, name: "codex", cwd: SyntheticCodex.cwd,
+                                                     startedAt: syntheticBase.addingTimeInterval(60)))
+        try otherRollout(codex, id: 902, start: 61, events: [("task_started", 62)])
+        clock.now = syntheticBase.addingTimeInterval(70)
+        engine.poll(now: clock.now)
+        let location = try #require(engine.openCard(id: id, now: clock.now)?.location)
+        #expect(location.otherSessionsInFolder.count == 1, "B")
+        let tree = JumpBackTests.ProcessTree(alive: [4242, 5000], records: codex.processes.records,
+                                             parents: [4242: 200, 200: 100, 5000: 610, 610: 600])
+        #expect(HostLocator(processes: tree, application: { Self.apps[$0] }).locate(location)?.name == "Terminal",
+                "B can only be the later process's, so A's is the Terminal one")
+    }
+
+    @Test func eachSessionNeedsAProcessOfItsOwn() {
+        let at = { (seconds: TimeInterval) in syntheticBase.addingTimeInterval(seconds) }
+        let early = ProcessRecord(pid: 1, name: "codex", cwd: "/w", startedAt: at(0))
+        let late = ProcessRecord(pid: 2, name: "codex", cwd: "/w", startedAt: at(100))
+        #expect(HostLocator.eachHasItsOwnProcess([at(10), at(200)], among: [early, late]))
+        #expect(HostLocator.eachHasItsOwnProcess([at(200), at(10)], among: [late, early]), "order does not matter")
+        #expect(!HostLocator.eachHasItsOwnProcess([at(10), at(20)], among: [early, late]), "both sessions predate the late one")
+        #expect(!HostLocator.eachHasItsOwnProcess([at(10), at(200)], among: [early]))
+        #expect(HostLocator.eachHasItsOwnProcess([nil], among: [late]), "no recorded activity: any process could")
     }
 
     // MARK: - A card whose session the monitor no longer has in memory

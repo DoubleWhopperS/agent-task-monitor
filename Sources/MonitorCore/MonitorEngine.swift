@@ -169,6 +169,10 @@ public final class MonitorEngine {
     /// Where the sessions are, for jumping back: the sessions of the last poll, and the last known place of
     /// sessions with an open entry. Never saved.
     private var locations: [String: SessionLocation] = [:]
+    /// From the last poll: per runtime and working directory, the latest activity of each session there not
+    /// known to have ended (by session key). Lets jumping back tell whether a session's process is among the
+    /// CLIs in its folder. Never saved.
+    private var folderSessions: [String: [String: Date]] = [:]
     private var lastRunning: [RunningItem] = []
     private var lastSubagents: [String: Int] = [:]
     private var lastRuntimes: [RuntimeStatus] = []
@@ -204,6 +208,7 @@ public final class MonitorEngine {
     public func update(results: [ProbeResult], now: Date) {
         var seen = Set<String>()
         var located: [String: SessionLocation] = [:]
+        var inFolders: [String: [String: Date]] = [:]
         var running: [RunningItem] = []
         var subagents: [String: Int] = [:]
         // Two polls less than 10 s apart cannot hide a turn of 10 s or more between them. After a longer
@@ -231,11 +236,13 @@ public final class MonitorEngine {
                     continue
                 }
                 seen.insert(key)
-                located[key] = SessionLocation(
-                    runtime: session.runtime, sessionID: session.sessionID, cwd: session.cwd, pid: session.pid,
-                    lastActivityAt: [session.startedAt, session.turnStartedAt, session.statusUpdatedAt, session.lastUserInputAt]
-                        .compactMap { $0 }.max()
-                )
+                let lastActivity = [session.startedAt, session.turnStartedAt, session.statusUpdatedAt, session.lastUserInputAt]
+                    .compactMap { $0 }.max()
+                located[key] = SessionLocation(runtime: session.runtime, sessionID: session.sessionID, cwd: session.cwd,
+                                               pid: session.pid, lastActivityAt: lastActivity)
+                if let cwd = session.cwd, session.processAlive != false, let lastActivity {
+                    inFolders[Self.folderKey(session.runtime, cwd), default: [:]][key] = lastActivity
+                }
                 let level = SupportLevel.of(runtime: session.runtime, entry: session.entry)
                 let previous = tracked[key]
                 let prompt = level == .full ? track(session, key: key, previous: previous, longGap: longGap, now: now) : nil
@@ -274,6 +281,7 @@ public final class MonitorEngine {
             located[entry.sessionKey] = locations[entry.sessionKey]
         }
         locations = located
+        folderSessions = inFolders
         for index in running.indices {
             running[index].subagents = subagents[running[index].id] ?? 0
         }
@@ -416,18 +424,18 @@ public final class MonitorEngine {
 
     /// New settings: saved, and applied at once (a shorter retention hides older handled entries now). A new
     /// reminder interval counts from each entry's start, but reminders it puts in the past are passed over,
-    /// not sent all at once.
+    /// not sent all at once. An entry gets at most two reminders whatever the changes: the k-th one comes at
+    /// the k-th time of the current schedule, and the count of those sent or passed over never goes down (so
+    /// after a longer interval the next reminder is the new schedule's second).
     public func setPreferences(_ preferences: Preferences, now: Date = Date()) {
         guard preferences != self.preferences else { return }
         let offsetsChanged = preferences.reminderOffsets != self.preferences.reminderOffsets
         self.preferences = preferences
         store?.savePreferences(preferences)
         if offsetsChanged {
-            // Counted again on the new schedule: reminders it puts in the past count as sent, the rest are
-            // still to come (also after a longer interval, whose first one is later than one already sent).
             for entry in ledger.open {
                 let passed = preferences.reminderOffsets.filter { now >= entry.enteredAt.addingTimeInterval($0) }.count
-                if passed != entry.remindersSent { ledger.update(id: entry.id) { $0.remindersSent = passed } }
+                if passed > entry.remindersSent { ledger.update(id: entry.id) { $0.remindersSent = passed } }
             }
         }
         tick(now: now)
@@ -460,7 +468,16 @@ public final class MonitorEngine {
     }
 
     private func location(of key: String, _ runtime: Runtime) -> SessionLocation? {
-        locations[key] ?? probes?.locate(runtime, sessionKey: key)
+        guard var location = locations[key] ?? probes?.locate(runtime, sessionKey: key) else { return nil }
+        if let cwd = location.cwd {
+            location.otherSessionsInFolder = (folderSessions[Self.folderKey(runtime, cwd)] ?? [:])
+                .filter { $0.key != key }.map(\.value).sorted()
+        }
+        return location
+    }
+
+    private static func folderKey(_ runtime: Runtime, _ cwd: String) -> String {
+        stableKey("folder", runtime.rawValue, cwd)
     }
 
     /// The user handled an entry (「标记已处理」 or a click on the card).
