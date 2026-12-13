@@ -420,6 +420,15 @@ import Testing
         #expect(notes.firsts == 1 && notes.reminders == 0)
     }
 
+    @Test func inputOneMillisecondAfterTheCompletionHandlesTheEntry() throws {
+        let (codex, clock, engine, _) = try codexTurnCompleted()
+        try codex.event("user_message", at: 20.001)
+        clock.advance(2)
+        engine.poll(now: clock.now)
+        #expect(engine.snapshot.attention.isEmpty)
+        #expect(engine.snapshot.handled.first?.handledBy == .newInput)
+    }
+
     @Test func completionWhoseInputAlreadyFollowedDoesNotEnter() throws {
         let (codex, clock, engine, notes) = try codexTurnRunning()
         try codex.event("task_complete", at: 20)

@@ -153,7 +153,7 @@ import Testing
 
     /// A Codex turn of more than 10 s that completes at 20.900 s, its entry saved, then the app restarted with
     /// the rollout and the codex process unchanged. `input` is the turn's only user message.
-    private func codexCardAcrossRestart(input: TimeInterval, start: TimeInterval) throws
+    private func codexCardAcrossRestart(input: TimeInterval, start: TimeInterval, wholeSecondLedger: Bool = false) throws
         -> (SyntheticCodex, SharedClock, MonitorEngine, NotificationRecorder, StateStore) {
         let codex = try SyntheticCodex()
         let store = temporaryStore()
@@ -172,6 +172,7 @@ import Testing
         clock.now = syntheticBase.addingTimeInterval(21.5)
         first.poll(now: clock.now)
         #expect(first.snapshot.attention.count == 1)
+        if wholeSecondLedger { try rewriteAsWholeSecondBuild(store) }
 
         let recorder = NotificationRecorder()
         let second = MonitorEngine(probes: ProbeSet(probes: [codex.probe(clock)]), store: store, notify: { recorder.record($0) })
@@ -193,6 +194,48 @@ import Testing
         // Control: real input after the completion still handles it.
         try codex.event("user_message", at: 40.25)
         clock.now = syntheticBase.addingTimeInterval(41)
+        engine.poll(now: clock.now)
+        #expect(engine.snapshot.attention.isEmpty)
+        #expect(engine.snapshot.handled.first?.handledBy == .newInput)
+    }
+
+    /// Rewrites the ledger as builds up to 4d52623 wrote it: `JSONEncoder` with `.iso8601` dates.
+    private func rewriteAsWholeSecondBuild(_ store: StateStore) throws {
+        struct OldLedger: Encodable {
+            var version = 1
+            var entries: [AttentionEntry]
+        }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        try encoder.encode(OldLedger(entries: store.loadLedger())).write(to: store.ledgerURL)
+        let text = try String(contentsOf: store.ledgerURL, encoding: .utf8)
+        #expect(text.contains("\"statusAt\":\"2026-01-15T10:00:20Z\""), "the old build cut 20.900 down to 20")
+        #expect(text.contains("\"eventAt\":\"2026-01-15T10:00:20Z\""))
+    }
+
+    @Test(arguments: [(input: 9.9, start: 9.9), (input: 20.65, start: 5.0)])
+    func wholeSecondLedgerFromAnOlderBuildKeepsTheCardAfterUpgrade(input: TimeInterval, start: TimeInterval) throws {
+        let (codex, clock, engine, notes, store) = try codexCardAcrossRestart(input: input, start: start, wholeSecondLedger: true)
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        #expect(engine.snapshot.attention.count == 1)
+        #expect(engine.snapshot.handled.isEmpty)
+        #expect(MenuBarState(snapshot: engine.snapshot) == .attention(1))
+        #expect(notes.requests.isEmpty)
+        // Control: input from the next second on still handles it.
+        try codex.event("user_message", at: 21.0)
+        clock.now = syntheticBase.addingTimeInterval(41)
+        engine.poll(now: clock.now)
+        #expect(engine.snapshot.attention.isEmpty)
+        #expect(engine.snapshot.handled.first?.handledBy == .newInput)
+    }
+
+    @Test func inputOneMillisecondAfterARestoredCompletionHandlesIt() throws {
+        let (codex, clock, engine, _, store) = try codexCardAcrossRestart(input: 9.9, start: 9.9)
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        #expect(engine.snapshot.attention.count == 1)
+        try codex.event("user_message", at: 20.901) // the next task_started is not written yet
+        clock.advance(2)
         engine.poll(now: clock.now)
         #expect(engine.snapshot.attention.isEmpty)
         #expect(engine.snapshot.handled.first?.handledBy == .newInput)
@@ -243,6 +286,12 @@ import Testing
         let rounded = try #require(store.loadLedger().first?.statusAt)
         #expect(fine > rounded)
         #expect(!MonitorEngine.isLater(fine, than: rounded))
+        // Adjacent milliseconds as the probe parses them: as Dates they differ by a hair under 0.001 s.
+        let done = try #require(CodexRolloutProbe.parseTimestamp("2026-01-15T10:00:20.900Z"))
+        let next = try #require(CodexRolloutProbe.parseTimestamp("2026-01-15T10:00:20.901Z"))
+        #expect(next.timeIntervalSince(done) < 0.001, "why a 1 ms threshold on the difference missed it")
+        #expect(MonitorEngine.isLater(next, than: done))
+        #expect(!MonitorEngine.isLater(done, than: next))
     }
 
     @Test func ledgerWrittenWithWholeSecondsStillLoads() throws {
@@ -256,5 +305,12 @@ import Testing
         try Data(json.utf8).write(to: store.ledgerURL)
         let loaded = try #require(store.loadLedger().first)
         #expect(loaded.enteredAt == syntheticBase.addingTimeInterval(21))
+        // Whole-second times compared with the source are read as the last millisecond of their second.
+        #expect(loaded.statusAt.map(StateStore.unixMilliseconds) == StateStore.unixMilliseconds(syntheticBase.addingTimeInterval(20.999)))
+        #expect(loaded.eventAt.map(StateStore.unixMilliseconds) == StateStore.unixMilliseconds(syntheticBase.addingTimeInterval(21.999)),
+                "a build without eventAt: the poll that saw the event")
+        // Saved again, they keep their milliseconds and are not widened twice.
+        store.saveLedger([loaded])
+        #expect(try #require(store.loadLedger().first).statusAt.map(StateStore.unixMilliseconds) == loaded.statusAt.map(StateStore.unixMilliseconds))
     }
 }

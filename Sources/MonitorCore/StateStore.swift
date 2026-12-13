@@ -54,17 +54,54 @@ public final class StateStore: @unchecked Sendable {
     /// `2026-01-15T10:00:20.900Z`: rounded to the nearest millisecond, written digit by digit so that
     /// formatting cannot cut a millisecond off.
     static func millisecondString(_ date: Date) -> String {
-        let (seconds, milliseconds) = Int64((date.timeIntervalSince1970 * 1000).rounded()).quotientAndRemainder(dividingBy: 1000)
+        let (seconds, milliseconds) = unixMilliseconds(date).quotientAndRemainder(dividingBy: 1000)
         let whole = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(seconds)))
         return whole.dropLast() + String(format: ".%03dZ", Int(milliseconds))
     }
 
+    /// Milliseconds since 1970, rounded: the unit times are stored and compared in.
+    static func unixMilliseconds(_ date: Date) -> Int64 {
+        Int64((date.timeIntervalSince1970 * 1000).rounded())
+    }
+
     // MARK: - Ledger
+
+    /// The times of each entry as written, to find whole-second ones.
+    private struct WrittenTimes: Decodable {
+        struct Entry: Decodable {
+            var statusAt: String?
+            var eventAt: String?
+            var enteredAt: String
+        }
+        var entries: [Entry]
+    }
 
     public func loadLedger() -> [AttentionEntry] {
         guard let data = try? Data(contentsOf: ledgerURL),
               let file = try? Self.decoder.decode(LedgerFile.self, from: data) else { return [] }
-        return file.entries
+        guard let written = try? JSONDecoder().decode(WrittenTimes.self, from: data), written.entries.count == file.entries.count else {
+            return file.entries
+        }
+        return zip(file.entries, written.entries).map(Self.widenWholeSeconds)
+    }
+
+    /// Builds before milliseconds were kept wrote times cut down to the whole second, so such a time stands
+    /// for any moment of its second. The times the engine compares with the data source are read as the last
+    /// millisecond of their second: the source's own record of that second, or an input earlier in it, is
+    /// then not taken for later activity, and anything from the next second on still is.
+    private static func widenWholeSeconds(_ entry: AttentionEntry, _ written: WrittenTimes.Entry) -> AttentionEntry {
+        let lastMillisecond: TimeInterval = 0.999
+        let isWholeSecond = { (text: String) in !text.contains(".") }
+        var entry = entry
+        if let text = written.statusAt, isWholeSecond(text) {
+            entry.statusAt = entry.statusAt?.addingTimeInterval(lastMillisecond)
+        }
+        if let text = written.eventAt {
+            if isWholeSecond(text) { entry.eventAt = entry.eventAt?.addingTimeInterval(lastMillisecond) }
+        } else if isWholeSecond(written.enteredAt) {
+            entry.eventAt = entry.enteredAt.addingTimeInterval(lastMillisecond) // no event time: the poll that saw it
+        }
+        return entry
     }
 
     public func saveLedger(_ entries: [AttentionEntry]) {

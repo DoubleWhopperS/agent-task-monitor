@@ -324,10 +324,11 @@ public final class MonitorEngine {
         }
     }
 
-    /// True when `time` is later than `other` by at least a millisecond. Times read back from the state
-    /// directory are rounded to milliseconds; a smaller difference is the same moment, not new activity.
+    /// True when `time` falls in a later millisecond than `other`. Times are compared in whole milliseconds,
+    /// the precision of the data sources and of the saved state: 20.901 s is later than 20.900 s, and a time
+    /// read back from the state directory is the same moment as the source time it was saved from.
     static func isLater(_ time: Date, than other: Date) -> Bool {
-        time.timeIntervalSince(other) >= 0.001
+        StateStore.unixMilliseconds(time) > StateStore.unixMilliseconds(other)
     }
 
     /// The 10 s filter. The length runs from the data source's earliest timestamp of the turn to its end.
