@@ -18,7 +18,8 @@ let package = Package(
         ),
         .testTarget(
             name: "MonitorCoreTests",
-            dependencies: ["MonitorCore"],
+            // atm-probe is a dependency so that its executable is built for ProbeReadOnlyTests.
+            dependencies: ["MonitorCore", "atm-probe"],
             resources: [.copy("Fixtures")]
         ),
     ]

@@ -68,11 +68,14 @@ public struct SessionObservation: Sendable, Equatable {
     public var lastUserInputAt: Date?
     public var parentSessionID: String?
     public var isSubagent: Bool
+    /// Earliest data-source timestamp of the current (or last) turn; nil when the source cannot tell.
+    public var turnStartedAt: Date?
 
     public init(
         runtime: Runtime, entry: Entry, entryRaw: String, sessionID: String, cwd: String?,
         state: SessionState, rawStatus: String, processAlive: Bool?, startedAt: Date?,
-        statusUpdatedAt: Date?, lastUserInputAt: Date?, parentSessionID: String?, isSubagent: Bool
+        statusUpdatedAt: Date?, lastUserInputAt: Date?, parentSessionID: String?, isSubagent: Bool,
+        turnStartedAt: Date? = nil
     ) {
         self.runtime = runtime
         self.entry = entry
@@ -87,6 +90,7 @@ public struct SessionObservation: Sendable, Equatable {
         self.lastUserInputAt = lastUserInputAt
         self.parentSessionID = parentSessionID
         self.isSubagent = isSubagent
+        self.turnStartedAt = turnStartedAt
     }
 }
 

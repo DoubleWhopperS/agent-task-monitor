@@ -46,6 +46,26 @@ enum Fixtures {
         guard sqlite3_exec(db, prefix + sql, nil, nil, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
         return dir
     }
+
+    /// Writes a fixture into a WAL database without checkpointing and, while the writer is still open,
+    /// copies the database and its non-empty `-wal` (and `-shm` if asked) to `destination`, as a writer
+    /// that was killed would leave them. The rows exist only in the `-wal` copy.
+    static func antigravityWALCopy(_ name: String, to destination: URL, keepSharedMemory: Bool) throws {
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent("atm-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destination.appendingPathComponent("presence"), withIntermediateDirectories: true)
+        let sql = try String(contentsOf: root.appendingPathComponent("antigravity/\(name)/conversation_summaries.sql"), encoding: .utf8)
+        let file = "conversation_summaries.db"
+        var db: OpaquePointer?
+        guard sqlite3_open(source.appendingPathComponent(file).path, &db) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
+        defer { sqlite3_close(db) }
+        guard sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;\n" + sql, nil, nil, nil) == SQLITE_OK else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        for suffix in ["", "-wal"] + (keepSharedMemory ? ["-shm"] : []) {
+            try FileManager.default.copyItem(at: source.appendingPathComponent(file + suffix), to: destination.appendingPathComponent(file + suffix))
+        }
+    }
 }
 
 extension Array where Element == SessionObservation {

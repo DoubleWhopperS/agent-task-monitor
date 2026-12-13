@@ -1,21 +1,28 @@
 import Foundation
 import SQLite3
 
-/// Minimal read-only SQLite access. Never writes to the database or creates files next to it.
+/// Minimal read-only SQLite access. Never writes to the database directory: no file is created,
+/// changed or removed next to the database.
 ///
-/// Databases are opened with `mode=ro`. When the last writer of a WAL database exits, SQLite
-/// checkpoints and deletes `-wal` and `-shm`, and a `mode=ro` connection cannot recreate `-shm`
-/// ("unable to open database file"). Only in that case, and only when no non-empty `-wal` file
-/// exists (so no committed data lives outside the main file), the file is reopened with `immutable=1`.
+/// A plain `mode=ro` connection still creates or rewrites the `-shm` file of a WAL database, so
+/// databases are opened with `mode=ro&readonly_shm=1`, which maps an existing `-shm` read-only and
+/// never creates one. That open fails when `-shm` does not exist:
+/// - `-wal` absent or empty: every committed page is in the main file (the last writer exited and
+///   checkpointed), so the file is reopened with `immutable=1`, which reads only the main file.
+/// - `-wal` not empty: committed data lives in the `-wal`, and reading it would need a `-shm`.
+///   The database is not opened and the caller reports a limited read.
 public final class SQLiteReader {
     public enum ReadError: Error, CustomStringConvertible {
         case open(String)
         case prepare(String)
+        case walWithoutSharedMemory
 
         public var description: String {
             switch self {
             case .open(let m): return "open failed: \(m)"
             case .prepare(let m): return "query failed: \(m)"
+            case .walWithoutSharedMemory:
+                return "write-ahead log without its -shm file; not opened, because reading it would create one"
             }
         }
     }
@@ -28,8 +35,10 @@ public final class SQLiteReader {
         var probe: OpaquePointer?
         let rc = sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master LIMIT 1", -1, &probe, nil)
         sqlite3_finalize(probe)
-        if rc == SQLITE_CANTOPEN && Self.walIsEmptyOrAbsent(path) {
+        if rc == SQLITE_CANTOPEN {
             sqlite3_close(db)
+            db = nil
+            guard Self.walIsEmptyOrAbsent(path) else { throw ReadError.walWithoutSharedMemory }
             db = try Self.open(path: path, immutable: true)
         }
         sqlite3_busy_timeout(db, 200)
@@ -40,8 +49,8 @@ public final class SQLiteReader {
         url.scheme = "file"
         url.path = path
         url.queryItems = [URLQueryItem(name: "mode", value: "ro")]
-            + (immutable ? [URLQueryItem(name: "immutable", value: "1")] : [])
-        let uri = url.string ?? "file:\(path)?mode=ro"
+            + [immutable ? URLQueryItem(name: "immutable", value: "1") : URLQueryItem(name: "readonly_shm", value: "1")]
+        guard let uri = url.string else { throw ReadError.open("invalid path") }
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX
         if sqlite3_open_v2(uri, &handle, flags, nil) != SQLITE_OK {

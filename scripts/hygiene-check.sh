@@ -101,9 +101,15 @@ for img in $images; do
   sum=$(shasum -a 256 "$img" | awk '{print $1}')
   grep -q -E "^$sum[[:space:]]+\*?$img\$" docs/assets/MANIFEST.txt 2>/dev/null || bad_images+="$img"$'\n'
 done
-# An image that was committed and later removed is still public through the history.
-for img in $(git log --name-only --format= "$BASE..HEAD" | sort -u | grep -i -E "$IMG_EXT"); do
-  [ -f "$img" ] || bad_images+="$img (only in history)"$'\n'
+# Every image version that a commit in BASE..HEAD adds or changes stays public through the history,
+# even if a later commit replaces or removes it. Each such version must be listed with its sha256 in
+# docs/assets/MANIFEST.txt as of that same commit.
+for commit in $(git rev-list "$BASE..HEAD"); do
+  while IFS= read -r img; do
+    sum=$(git cat-file blob "$commit:$img" | shasum -a 256 | awk '{print $1}')
+    git show "$commit:docs/assets/MANIFEST.txt" 2>/dev/null | grep -q -E "^$sum[[:space:]]+\*?$img\$" \
+      || bad_images+="$img (version in commit $(git rev-parse --short "$commit"))"$'\n'
+  done < <(git diff-tree -m -r --root --no-commit-id --name-only --diff-filter=ACMRT "$commit" | sort -u | grep -i -E "$IMG_EXT")
 done
 if [ -z "$bad_images" ]; then pass "AC-H.3a $(count_lines "$images") image(s), all listed in docs/assets/MANIFEST.txt with matching sha256"; else
   fail "AC-H.3a images missing from docs/assets/MANIFEST.txt or with a different sha256:"; printf '%s' "$bad_images" | sed 's/^/      /'; fi

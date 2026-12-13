@@ -22,6 +22,9 @@ public final class ClaudeRegistryProbe: SessionProbe {
     private let processes: ProcessInspecting
     /// An idle session whose status changed later than this after start has finished at least one turn.
     public static let completedAfterStart: TimeInterval = 2
+    /// Start of the current or last turn per session. The registry keeps only the latest status change,
+    /// so the moment a turn started is remembered from the poll that first saw it busy or waiting.
+    private var turns: [String: (start: Date, active: Bool)] = [:]
 
     public init(root: URL = DefaultRoots.claudeSessions, processes: ProcessInspecting = LiveProcessTable()) {
         self.root = root
@@ -47,10 +50,26 @@ public final class ClaudeRegistryProbe: SessionProbe {
                 failures += 1
                 continue
             }
-            sessions.append(Self.observation(from: record, pid: pid, sessionID: sessionID, alive: isSameProcessAlive(pid: pid, procStart: record.procStart)))
+            var observation = Self.observation(from: record, pid: pid, sessionID: sessionID, alive: isSameProcessAlive(pid: pid, procStart: record.procStart))
+            observation.turnStartedAt = trackTurn(observation)
+            sessions.append(observation)
         }
+        let present = Set(sessions.map(\.sessionID))
+        turns = turns.filter { present.contains($0.key) }
         let status: SourceStatus = (candidates > 0 && failures == candidates) ? .readLimited("registry format not recognised") : .ok
         return [ProbeResult(runtime: .claudeCode, source: source, status: status, sessions: sessions)]
+    }
+
+    private func trackTurn(_ observation: SessionObservation) -> Date? {
+        let key = observation.sessionID
+        guard observation.state == .running || observation.state == .waiting else {
+            turns[key]?.active = false
+            return turns[key]?.start
+        }
+        if let turn = turns[key], turn.active { return turn.start }
+        let start = observation.statusUpdatedAt ?? Date()
+        turns[key] = (start, true)
+        return start
     }
 
     static func observation(from record: Record, pid: Int32, sessionID: String, alive: Bool) -> SessionObservation {

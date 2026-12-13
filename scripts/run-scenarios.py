@@ -1,317 +1,212 @@
 #!/usr/bin/env python3
-"""Drive an agent CLI through the M1 probe scenarios in a pseudo-terminal.
+"""Drive an agent CLI through the probe scenarios of PLAN v2 (signals 3a–3f) in a pseudo-terminal.
 
-While the CLI runs in a fresh temporary directory, `atm-probe watch --match-cwd <that dir>`
-records every state change. The script writes a redacted Markdown log: action and
-observation times relative to the start, raw status enum values and derived states.
-It never writes session ids, paths, prompts or replies into the log.
+Each scenario starts the CLI in a new folder whose name carries the run marker, passes the first prompt
+on the command line, and records `atm-probe watch --match-cwd <folder>`. Later input goes through the
+screen gate (scripts/screen_gate.py): only whitelisted test screens receive keys, one character at a
+time, each echoed before the next. Logs contain aliases, enum values and times only: no session ids,
+paths, prompts or replies.
 
-This spends a little model quota: each scenario is one or two very short turns.
+Isolation (PLAN v2, change 2):
+- codex runs with CODEX_HOME set to a new folder in the system temporary directory, holding a minimal
+  config and a copy of ~/.codex/auth.json (mode 600, deleted when the script exits, also on errors and
+  on SIGINT/SIGTERM/SIGHUP). The copy is never written back.
+- claude runs in its real configuration. Scenario folders are created inside --claude-trusted-parent, a
+  folder Claude Code already trusts, so that Claude inherits the trust and shows no trust dialog. The
+  driver never answers a trust dialog: it is not a test screen.
+- Before and after the batch the SHA-256 of ~/.claude/settings.json, ~/.codex/config.toml and
+  ~/.codex/hooks.json are recorded; any difference fails the batch (AC4a).
 
-usage: scripts/run-scenarios.py RUNTIME SCENARIO [SCENARIO ...] --out FILE [--probe PATH] [--debug-dir DIR] [--ac3]
-  RUNTIME   claude | codex | agy | agy-print | codex-exec
-  SCENARIO  long | followup | permission | abort | kill | subagent
-            (agy-print / codex-exec run one non-interactive process per turn and support
-             long | followup | abort | kill | subagent)
-  --ac3     also poll `swift run --skip-build -q atm-probe snapshot --json` and report when it first shows
-            running after the start and completed after the reply (AC3 of the M1 plan)
+This spends a little model quota: each scenario is one or two short turns.
+
+usage: scripts/run-scenarios.py RUNTIME --out-dir DIR [--scenarios NAME ...] [--claude-trusted-parent DIR]
+                                [--codex-model NAME] [--probe PATH] [--debug-dir DIR]
+  RUNTIME    claude | codex
+  scenarios  first-long (3a 3b 3c 3e) | abort (3f) | kill (3d) | permission (waiting for approval)
+Exit status: 0 = every scenario measured and every safety check passed; 1 = a scenario failed or a
+measurement is missing; 3 = a safety check (4a, S.1, S.2) failed.
 """
 import argparse
+import atexit
 import datetime
-import fcntl
+import hashlib
 import json
 import os
-import pty
 import re
-import select
+import secrets
 import shutil
 import signal
-import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import threading
 import time
 
-ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|[\x00-\x08\x0b-\x1f\x7f]")
-CURSOR_FORWARD = re.compile(rb"\x1b\[(\d*)C")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import screen_gate  # noqa: E402
+
 KEEP_ENV = [
     "HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "SSH_AUTH_SOCK",
     "http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY",
     "__CF_USER_TEXT_ENCODING",
 ]
+HOME = os.path.expanduser("~")
+GUARDED_FILES = ["~/.claude/settings.json", "~/.codex/config.toml", "~/.codex/hooks.json"]
+WATCH_INTERVAL = 0.5
+LIMIT = 5.0  # PLAN v2: 3a, 3b, 3d, 3e, 3f must be within 5 s
 
-# Every turn asks for a reply "ATM_<CODEWORD>" with a fresh code word. The prompt never contains the
-# joined marker, so the marker can only come from the reply (some TUIs redraw earlier turns).
-CODEWORDS = ["ALPHA", "BRAVO", "CHARLIE", "DELTA", "ECHO", "FOXTROT", "GOLF", "HOTEL", "INDIA", "JULIET"]
+# Each turn asks for "ATM_<CODEWORD>" with a fresh code word; the prompt never contains the joined
+# marker, so it can only appear on the screen in the reply.
+CODEWORDS = ["ALPHA", "BRAVO", "CHARLIE", "DELTA", "ECHO", "FOXTROT"]
 REPLY = "reply with the word ATM, an underscore, then the word {word}, and nothing else."
-LONG_PROMPT = "Use your shell tool to run the command `sleep 12`. When it finishes, " + REPLY
-SHORT_PROMPT = REPLY[0].upper() + REPLY[1:]
-PERMISSION_PROMPT = "Use your shell tool to run the command `touch atm-permission-probe.txt`, then " + REPLY
-ABORT_PROMPT = LONG_PROMPT
-SUBAGENT_PROMPTS = {
-    "claude": "Use the Agent tool to launch one general-purpose subagent whose whole task is to reply with the single word hi. Do not do anything else yourself. Wait for it, then " + REPLY,
-    "codex": "Spawn one sub-agent whose whole task is to reply with the single word hi, wait for it, then " + REPLY,
-    "agy": "Delegate to one subagent whose whole task is to reply with the single word hi, wait for it, then " + REPLY,
-}
+LONG_PROMPT = "[{marker}] Use your shell tool to run the command `sleep 12`. When it finishes, " + REPLY
+SHORT_PROMPT = "Reply with the word ATM, an underscore, then the word {word}, and nothing else."
+PERMISSION_PROMPT = "[{marker}] Use your shell tool to run the command `touch atm-permission-probe.txt`, then " + REPLY
 
 
-class Runtime:
-    def __init__(self, name, argv, ready, trust=None, trust_keys="\r", permission=None, deny_keys="\x1b",
-                 interrupt_keys="\x1b", exit_keys=("\x03", "\x03"), submit="\r", danger=None):
-        self.name, self.argv, self.ready, self.trust, self.trust_keys = name, argv, ready, trust, trust_keys
-        self.permission, self.deny_keys, self.interrupt_keys = permission, deny_keys, interrupt_keys
-        self.exit_keys, self.submit = exit_keys, submit
-        self.title, self.version_argv = f"{name} CLI (interactive)", [argv[0], "--version"]
-        # Screens that must never receive keystrokes. If one appears, the CLI is killed at once.
-        self.danger = re.compile(danger) if danger else None
+def sha256(path):
+    try:
+        with open(path, "rb") as handle:
+            return hashlib.sha256(handle.read()).hexdigest()
+    except FileNotFoundError:
+        return "missing"
 
 
-RUNTIMES = {
-    # Low-cost settings for test turns. Flags only apply to this process; no config file is written.
-    "claude": Runtime(
-        "claude", ["claude", "--model", "haiku", "--permission-mode", "manual", "--allowedTools", "Bash(sleep:*)"],
-        ready=r"(?i)for\s*shortcuts|manual\s*mode|Try\s*\"",
-        trust=r"(?i)Yes,\s*I\s*trust\s*this\s*folder",
-        trust_keys="\x1b[B\r",
-        permission=r"(?i)Do\s*you\s*want\s*to\s*proceed",
-        exit_keys=("\x04", "\x04"),
-    ),
-    "codex": Runtime(
-        "codex", ["codex", "--ask-for-approval", "on-request", "--sandbox", "read-only",
-                  "-c", "model_reasoning_effort=\"low\"",
-                  # Trust the scenario folder for this process only (a -c override is not saved).
-                  "-c", "projects={\"{cwd}\"={trust_level=\"trusted\"}}"],
-        ready=r"(?i)Ask\s*Codex\s*to\s*do\s*anything",
-        # Codex may open an "update available" dialog first; Esc skips it without updating.
-        trust=r"(?i)Update\s*available",
-        trust_keys="\x1b",
-        permission=r"(?i)allow\s*command|would\s*you\s*like\s*to\s*run|approve|Yes,\s*proceed",
-        deny_keys="\x1b",
-        # Typing into these screens can open or resume an existing conversation.
-        danger=r"(?i)Trust\s*this\s*folder|Agent\s*command\s*center|Use\s*session\s*directory|Back\s*to\s*Agent",
-    ),
-    "agy": Runtime(
-        "agy", ["agy", "--effort", "low"],
-        ready=r"(?i)for shortcuts|ask anything|type a message|>\s|esc",
-        trust=r"(?i)do you trust|trust this (folder|workspace)",
-        permission=r"(?i)allow|approve|run this command|do you want",
-        danger=r"(?i)resume\s*(a\s*)?(previous\s*)?conversation|select\s*(a\s*)?conversation",
-    ),
-}
+def iso_to_epoch(value):
+    return None if not value else datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
 
-# Non-interactive print mode: one process per turn. Used for Antigravity, whose interactive CLI
-# currently opens a first-run preference step that would be saved.
-PRINT_RUNTIMES = {
-    "agy-print": {
-        "version": ["agy", "--version"],
-        # Only `sleep` / `touch` in a fresh temporary folder are requested, so auto-approval is contained.
-        "argv": ["agy", "--effort", "low", "--dangerously-skip-permissions"],
-        "continue": ["--continue"],
-        "prompt_flag": ["-p"],
-    },
-    "codex-exec": {
-        "version": ["codex", "--version"],
-        "argv": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only",
-                 "-c", "model_reasoning_effort=\"low\""],
-        "continue": None,  # `codex exec resume --last` takes different arguments; not used
-        "prompt_flag": [],
-    },
-}
+# -- isolation ----------------------------------------------------------------------------------------
+class CodexHome:
+    """A temporary CODEX_HOME with a minimal config and a mode-600 copy of auth.json (AC-S.2)."""
 
+    def __init__(self, model):
+        self.model = model
+        self.path = None
+        self.result = {}
+        self.source = os.path.join(HOME, ".codex", "auth.json")
 
-class SnapshotPoller:
-    """Polls `swift run -q atm-probe snapshot --json` back to back (AC3).
+    def __enter__(self):
+        self.path = tempfile.mkdtemp(prefix="atm-codex-home-")  # system temporary directory, mode 700
+        atexit.register(self.cleanup)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, self._on_signal)
+        self.result["original_sha_start"] = sha256(self.source)
+        copy = os.path.join(self.path, "auth.json")
+        fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as out, open(self.source, "rb") as src:
+            out.write(src.read())
+        self.result["copy_mode"] = oct(os.stat(copy).st_mode & 0o777)
+        with open(os.path.join(self.path, "config.toml"), "w") as handle:
+            handle.write(self._minimal_config(self.model))
+        return self
 
-    Each sample is timed by the snapshot's own `takenAt`, i.e. when the probe read the data sources."""
-
-    def __init__(self, cwd):
-        self.samples = []
-        self.stopped = False
-        self.cwd = cwd
-        threading.Thread(target=self._loop, daemon=True).start()
-
-    def _loop(self):
-        while not self.stopped:
-            started = time.time()
-            proc = subprocess.run(["swift", "run", "--skip-build", "-q", "atm-probe", "snapshot", "--json",
-                                   "--match-cwd", self.cwd],
-                                  capture_output=True, text=True)
-            try:
-                report = json.loads(proc.stdout)
-                states = {x["state"] for x in report["sessions"] if not x["subagent"]}
-                taken = datetime.datetime.fromisoformat(report["takenAt"].replace("Z", "+00:00")).timestamp()
-            except (ValueError, KeyError):
-                continue
-            self.samples.append((taken, states))
-
-    def first(self, state, after):
-        """Time of the first snapshot taken after `after` that shows `state`, and how many earlier
-        snapshots taken after `after` did not show it."""
-        missed = 0
-        for taken, states in sorted(self.samples):
-            if taken < after:
-                continue
-            if state in states:
-                return taken, missed
-            missed += 1
-        return None, missed
-
-    def stop(self):
-        self.stopped = True
-
-
-class UnsafeScreen(Exception):
-    pass
-
-
-class Terminal:
-    """A CLI attached to a pseudo-terminal, answering the usual terminal capability queries."""
-
-    def __init__(self, argv, cwd, env, debug_path=None, danger=None):
-        self.danger = danger
-        executable = shutil.which(argv[0], path=env.get("PATH"))
-        if not executable:
-            raise SystemExit(f"{argv[0]} not found on PATH")
-        pid, fd = pty.fork()
-        if pid == 0:
-            os.chdir(cwd)
-            os.execve(executable, [executable] + argv[1:], env)
-        self.pid, self.fd = pid, fd
-        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 160, 0, 0))
-        self.text = ""
-        self.chunks = []  # (time received, text length after the chunk)
-        self.lock = threading.Lock()
-        self.debug = open(debug_path, "ab") if debug_path else None
-        self.closed = False
-        threading.Thread(target=self._pump, daemon=True).start()
-
-    def _pump(self):
-        while not self.closed:
-            try:
-                ready, _, _ = select.select([self.fd], [], [], 0.2)
-                if not ready:
-                    continue
-                data = os.read(self.fd, 65536)
-            except OSError:
-                break
-            if not data:
-                break
-            if self.debug:
-                self.debug.write(data)
-                self.debug.flush()
-            self._answer_queries(data)
-            spaced = CURSOR_FORWARD.sub(lambda m: b" " * int(m.group(1) or b"1"), data)
-            clean = ANSI.sub(b"", spaced).decode("utf-8", "replace")
-            with self.lock:
-                self.text += clean
-                self.chunks.append((time.time(), len(self.text)))
-        self.closed = True
-
-    def _answer_queries(self, data):
-        if b"\x1b[6n" in data:
-            self.send("\x1b[1;1R")
-        if b"\x1b[c" in data or b"\x1b[0c" in data:
-            self.send("\x1b[?62;22c")
-        for code in re.findall(rb"\x1b\](1[01]);\?", data):
-            self.send(f"\x1b]{code.decode()};rgb:0000/0000/0000\x1b\\")
-        if b"\x1b[?u" in data:
-            self.send("\x1b[?0u")
-
-    def send(self, keys):
+    @staticmethod
+    def _minimal_config(model):
+        """A fixed model, low reasoning effort, no update check, and the TUI's one-time notices from the
+        real config (only that table is read). Hooks, notify, plugins and MCP servers are not copied. The
+        model is not taken from the real config: the desktop app may select one this CLI does not accept."""
+        import tomllib
         try:
-            os.write(self.fd, keys.encode())
+            with open(os.path.join(HOME, ".codex", "config.toml"), "rb") as handle:
+                real = tomllib.load(handle)
+        except (OSError, ValueError):
+            real = {}
+        lines = [f"model = {json.dumps(model)}", 'model_reasoning_effort = "low"', "check_for_update_on_startup = false", "", "[tui]",
+                  "screen_reader_detection_done = true", "", "[tui.model_availability_nux]"]
+        nux = (real.get("tui") or {}).get("model_availability_nux") or {}
+        lines += [f"{json.dumps(k)} = {int(v)}" for k, v in nux.items() if isinstance(v, int)]
+        return "\n".join(lines) + "\n"
+
+    def env(self):
+        return {"CODEX_HOME": self.path}
+
+    def label(self):
+        return f"<tmp>/{os.path.basename(self.path)}"
+
+    def marker_hits(self, marker):
+        return count_marker(os.path.join(self.path, "sessions"), marker)
+
+    @staticmethod
+    def _on_signal(signum, _frame):
+        # Unwind normally: the running scenario closes its CLI first, then main() removes the folder.
+        raise SystemExit(128 + signum)
+
+    def cleanup(self):
+        if not self.path or not os.path.exists(self.path):
+            return
+        copy = os.path.join(self.path, "auth.json")
+        self.result["copy_sha_end"] = sha256(copy)
+        self.result["original_sha_end"] = sha256(self.source)
+        shutil.rmtree(self.path, ignore_errors=True)
+        self.result["removed"] = not os.path.exists(self.path)
+
+    def __exit__(self, *_):
+        self.cleanup()
+
+
+def count_marker(root, marker):
+    """Number of files under `root` (or the file itself) whose bytes contain `marker`."""
+    needle = marker.encode()
+    paths = []
+    if os.path.isfile(root):
+        paths = [root]
+    elif os.path.isdir(root):
+        for folder, _, files in os.walk(root):
+            paths += [os.path.join(folder, f) for f in files]
+    hits = 0
+    for path in paths:
+        try:
+            with open(path, "rb") as handle:
+                hits += needle in handle.read()
         except OSError:
             pass
-
-    def assert_safe(self):
-        with self.lock:
-            match = self.danger.search(self.text) if self.danger else None
-        if match:
-            self.kill_group()
-            raise UnsafeScreen(f"unexpected screen ({match.group(0)!r}); CLI killed before sending more keys")
-
-    def send_checked(self, keys):
-        self.assert_safe()
-        self.send(keys)
-
-    def type_and_submit(self, text, submit):
-        self.assert_safe()
-        for chunk in (text[i:i + 32] for i in range(0, len(text), 32)):
-            self.send(chunk)
-            time.sleep(0.05)
-        time.sleep(0.6)
-        self.assert_safe()
-        self.send(submit)
-
-    def mark(self):
-        with self.lock:
-            return len(self.text)
-
-    def found_at(self, pattern, since):
-        """When the first match after `since` arrived (time of the chunk that completed it), or None."""
-        with self.lock:
-            match = re.compile(pattern).search(self.text, since)
-            if not match:
-                return None
-            return next((t for t, end in self.chunks if end >= match.end()), None)
-
-    def wait_for(self, pattern, since, timeout):
-        regex = re.compile(pattern)
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            with self.lock:
-                match = regex.search(self.text, since)
-            if match:
-                return time.time()
-            if self.closed:
-                return None
-            time.sleep(0.05)
-        return None
-
-    def wait_quiet(self, seconds, timeout):
-        """Waits until no output arrived for `seconds`."""
-        deadline = time.time() + timeout
-        last_len, last_change = self.mark(), time.time()
-        while time.time() < deadline:
-            time.sleep(0.1)
-            now_len = self.mark()
-            if now_len != last_len:
-                last_len, last_change = now_len, time.time()
-            elif time.time() - last_change >= seconds:
-                return True
-        return False
-
-    def alive(self):
-        try:
-            pid, _ = os.waitpid(self.pid, os.WNOHANG)
-            return pid == 0
-        except ChildProcessError:
-            return False
-
-    def kill_group(self):
-        try:
-            os.killpg(self.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            return
-        try:
-            os.waitpid(self.pid, 0)  # reap at once, as an interactive shell would
-        except ChildProcessError:
-            pass
-
-    def close(self):
-        self.closed = True
-        if self.debug:
-            self.debug.close()
+    return hits
 
 
+def claude_writes(marker):
+    """Counts (no names, no content) of what Claude Code recorded for this run's scenario folders."""
+    projects = os.path.join(HOME, ".claude", "projects")
+    folders = sum(marker in name for name in os.listdir(projects)) if os.path.isdir(projects) else 0
+    try:
+        with open(os.path.join(HOME, ".claude.json")) as handle:
+            entries = sum(marker in key for key in (json.load(handle).get("projects") or {}))
+    except (OSError, ValueError):
+        entries = 0
+    return (f"Claude's own writes for this run (accepted by PLAN v2): {folders} transcript folder(s) under "
+            f"~/.claude/projects and {entries} project entr(ies) in ~/.claude.json, all named after the scenario "
+            f"folders; scenario folders inherit trust from --claude-trusted-parent, and the claude screen whitelist "
+            f"has no trust dialog, so none was answered")
+
+
+def secret_values():
+    """String values of auth.json (only used to prove they are not in any log)."""
+    try:
+        with open(os.path.join(HOME, ".codex", "auth.json")) as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    found = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+        elif isinstance(node, str) and len(node) >= 12:
+            found.append(node)
+    walk(data)
+    return found
+
+
+# -- probe ----------------------------------------------------------------------------------------------
 class Watcher:
-    def __init__(self, probe, cwd, duration):
+    def __init__(self, probe, cwd, roots):
         self.events = []
         self.proc = subprocess.Popen(
-            [probe, "watch", "--match-cwd", cwd, "--interval", "0.25", "--duration", str(duration)],
+            [probe, "watch", "--match-cwd", cwd, "--interval", str(WATCH_INTERVAL), "--duration", "900"] + roots,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
         threading.Thread(target=self._pump, daemon=True).start()
@@ -325,14 +220,15 @@ class Watcher:
             event["_recv"] = time.time()
             self.events.append(event)
 
-    def wait_state(self, states, since, timeout, alias=None):
+    def first(self, test, since, timeout):
         deadline = time.time() + timeout
-        while time.time() < deadline:
+        while True:
             for event in list(self.events):
-                if event["_recv"] >= since and event["state"] in states and (alias is None or event["alias"] == alias):
+                if event["_recv"] >= since and not event.get("subagent") and test(event):
                     return event
+            if time.time() >= deadline:
+                return None
             time.sleep(0.05)
-        return None
 
     def stop(self):
         self.proc.terminate()
@@ -342,422 +238,417 @@ class Watcher:
             self.proc.kill()
 
 
-class Session:
-    def __init__(self, runtime, probe, debug_dir, label):
-        self.runtime = runtime
-        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="atm-scenario-"))
-        subprocess.run(["git", "init", "-q"], cwd=self.tmp, check=True)
+# -- runtimes -------------------------------------------------------------------------------------------
+class Runtime:
+    def __init__(self, name, title, argv, probe_root_flag, log_prefix, before_prompt=()):
+        self.name, self.title, self.argv, self.probe_root_flag = name, title, argv, probe_root_flag
+        self.log_prefix = log_prefix
+        self.before_prompt = list(before_prompt)
+        self.policy = screen_gate.POLICIES[name]
+
+
+RUNTIMES = {
+    # Low-cost settings for test turns; flags apply to this process only.
+    "claude": Runtime("claude", "Claude Code CLI (interactive)",
+                      ["claude", "--model", "haiku", "--permission-mode", "manual", "--allowedTools", "Bash(sleep:*)"],
+                      "--claude-root", "claude-code-cli", before_prompt=["--"]),  # --allowedTools would also take the prompt
+    # The scenario folder is trusted for this process only; a -c override is not saved.
+    "codex": Runtime("codex", "Codex CLI (interactive)",
+                     ["codex", "--ask-for-approval", "on-request", "--sandbox", "read-only",
+                      "-c", 'projects={"{cwd}"={trust_level="trusted"}}'],
+                     "--codex-root", "codex-cli"),
+}
+ALL_ROOTS = ["--claude-root", "--codex-root", "--antigravity-cli-root", "--antigravity-ide-root"]
+
+
+class Batch:
+    def __init__(self, args):
+        self.args = args
+        self.runtime = RUNTIMES[args.runtime]
+        self.marker = f"atm-scn-{time.strftime('%m%d%H%M')}{secrets.token_hex(2)}"
+        self.probe = os.path.abspath(args.probe)
+        self.codex_home = None
+        self.failures = []
+        self.safety = []
+        self.commands = []
+
+    def env(self):
         env = {k: os.environ[k] for k in KEEP_ENV if k in os.environ}
         env.update(TERM="xterm-256color", COLORTERM="truecolor")
-        self.t0 = time.time()
+        if self.codex_home:
+            env.update(self.codex_home.env())
+        return env
+
+    def scenario_dir(self, name):
+        parent = self.args.claude_trusted_parent if self.runtime.name == "claude" else None
+        return os.path.realpath(tempfile.mkdtemp(prefix=f"{self.marker}-{name}-", dir=parent))
+
+    def probe_roots(self, cwd):
+        missing = os.path.join(cwd, ".no-such-source")
+        roots = []
+        for flag in ALL_ROOTS:
+            if flag == self.runtime.probe_root_flag:
+                if self.codex_home:
+                    roots += [flag, os.path.join(self.codex_home.path, "sessions")]
+            else:
+                roots += [flag, missing]  # only this runtime's source is read
+        return roots
+
+    def version(self):
+        try:
+            out = subprocess.run([self.runtime.argv[0], "--version"], capture_output=True, text=True, timeout=30,
+                                 env=self.env()).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return "unknown"
+        match = re.search(r"\d+\.\d+\.\d+[\w.-]*", out)
+        return match.group(0) if match else "unknown"
+
+
+class Scenario:
+    def __init__(self, batch, name):
+        self.batch, self.name = batch, name
+        self.runtime = batch.runtime
+        self.cwd = batch.scenario_dir(name)
+        self.log, self.results = [], []
         self.turns = 0
-        self.log = []
-        self.watcher = Watcher(probe, self.tmp, 900)
-        time.sleep(1.0)
-        debug = os.path.join(debug_dir, f"{runtime.name}-{label}.pty") if debug_dir else None
-        argv = [arg.replace("{cwd}", self.tmp) for arg in runtime.argv]
-        self.term = Terminal(argv, self.tmp, env, debug, runtime.danger)
-        self.note("launch CLI")
+        self.alias = None
+        self.failed = None
+        self.watcher = Watcher(batch.probe, self.cwd, batch.probe_roots(self.cwd))
+        time.sleep(1.5)
+        self.t0 = time.time()
 
     def rel(self, t):
         return None if t is None else round(t - self.t0, 2)
 
-    def note(self, action, t=None):
-        self.log.append((self.rel(t or time.time()), action))
+    def note(self, text, t=None):
+        self.log.append((self.rel(t or time.time()), text))
 
-    def start(self):
-        rt, term = self.runtime, self.term
-        if rt.trust:
-            seen = term.wait_for(rt.trust, 0, 12)
-            if seen:
-                time.sleep(0.5)
-                term.send_checked(rt.trust_keys)
-                self.note("dismissed the start-up prompt")
-        term.wait_quiet(2.0, 25)
-        if not term.wait_for(rt.ready, 0, 15):
-            term.kill_group()
-            raise UnsafeScreen("ready prompt never appeared; CLI killed without typing")
-        term.assert_safe()
-        self.note("CLI ready")
-
-    def turn(self, prompt, label):
-        """Submits a prompt; returns (submit time, output offset, regex of this turn's reply marker)."""
-        word = CODEWORDS[self.turns % len(CODEWORDS)]
+    def launch(self, prompt):
+        word = CODEWORDS[self.turns]
         self.turns += 1
-        offset = self.term.mark()
-        self.term.type_and_submit(prompt.format(word=word), self.runtime.submit)
-        submitted = time.time()
-        self.note(f"submit prompt ({label})", submitted)
-        return submitted, offset, f"ATM_{word}"
+        argv = [a.replace("{cwd}", self.cwd) for a in self.runtime.argv]
+        argv += self.runtime.before_prompt + [prompt.format(marker=self.batch.marker, word=word)]
+        env = self.batch.env()
+        shown = ("CODEX_HOME=" + self.batch.codex_home.label() + " " if self.batch.codex_home else "") + " ".join(
+            "<prompt>" if a == argv[-1] else a.replace(self.cwd, "<scenario dir>") for a in argv
+        )
+        self.batch.commands.append(shown)
+        debug = os.path.join(self.batch.args.debug_dir, f"{self.runtime.name}-{self.name}.pty") if self.batch.args.debug_dir else None
+        launched = time.time()
+        self.term = screen_gate.GatedTerminal(argv, self.cwd, env, self.runtime.policy, debug_path=debug,
+                                              on_event=lambda m: self.note(m))
+        self.note("launched the CLI with the first prompt as an argument (no keys)", launched)
+        return launched, f"ATM_{word}"
 
-    def finish(self):
-        for key in self.runtime.exit_keys:
-            self.term.send(key)
-            time.sleep(0.6)
-        deadline = time.time() + 8
-        while time.time() < deadline and self.term.alive():
-            time.sleep(0.2)
+    def type_turn(self, prompt):
+        word = CODEWORDS[self.turns]
+        self.turns += 1
+        pressed = self.term.submit(prompt.format(word=word))
+        self.note("typed the prompt through the screen gate and pressed Enter", pressed)
+        return pressed, f"ATM_{word}"
+
+    def running_after(self, since, timeout=90):
+        event = self.watcher.first(lambda e: e["state"] == "running", since, timeout)
+        if event and self.alias is None:
+            self.alias = event["alias"]
+        return event
+
+    def event_for(self, test, since, timeout):
+        return self.watcher.first(lambda e: e["alias"] == self.alias and test(e), since, timeout)
+
+    def reply_seen(self, marker, timeout=150):
+        seen = self.term.wait_text(re.escape(marker), timeout)
+        if seen:
+            self.note("reply marker visible on the screen", seen)
+        return seen
+
+    def close(self):
+        """Closes the terminal (SIGHUP to the process group), like closing the window; no keys."""
         if self.term.alive():
-            self.term.kill_group()
-            self.note("CLI did not exit on exit keys; killed")
-        else:
-            self.note("CLI exited normally")
+            self.term.kill_group(signal.SIGHUP)
+            deadline = time.time() + 6
+            while time.time() < deadline and self.term.alive():
+                time.sleep(0.2)
+            if self.term.alive():
+                self.term.kill_group()
+            self.note("closed the terminal (SIGHUP)")
         time.sleep(3)
         self.watcher.stop()
         self.term.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        if self.term.stopped and self.batch.args.debug_dir and self.term.screen_at_stop is not None:
+            with open(os.path.join(self.batch.args.debug_dir, f"{self.runtime.name}-{self.name}-stop.txt"), "w") as f:
+                f.write(redact(self.term.screen_at_stop, self.cwd))
+        shutil.rmtree(self.cwd, ignore_errors=True)
+
+    def measure(self, row, signal_name, start_label, start, end_label, end_event, limit=LIMIT, note=""):
+        value = None if (start is None or end_event is None) else round(end_event["_recv"] - start, 2)
+        passed = None if limit is None or value is None else value <= limit
+        self.results.append({"row": row, "signal": signal_name, "start": start_label, "end": end_label,
+                             "value": value, "limit": limit, "pass": passed, "note": note})
+        if limit is not None and not passed:
+            self.failed = self.failed or f"{row} {'not measured' if value is None else 'over the limit'}"
+        return value
 
 
-def measure_turn(session, prompt, label, results, expect_done=True, done_timeout=120):
-    submitted, offset, marker = session.turn(prompt, label)
-    running = session.watcher.wait_state({"running"}, submitted - 0.5, 30)
-    alias = running and running["alias"]
-    completed = session.watcher.wait_state({"completed"}, submitted, done_timeout, alias)
-    time.sleep(1.5)
-    done_ui = session.term.found_at(marker, offset) if expect_done else None
-    if done_ui:
-        session.note("reply marker visible in the terminal", done_ui)
-    end = done_ui
-    if end is None and completed and completed.get("statusUpdatedAt"):
-        # No reliable reply marker (some TUIs stream text in fragments): use the runtime's own
-        # timestamp for the end of the turn instead.
-        end = datetime.datetime.fromisoformat(completed["statusUpdatedAt"].replace("Z", "+00:00")).timestamp()
-        session.note("turn end taken from the data source timestamp (reply marker not found)", end)
-    extra = ac3_fields(session, submitted, end) if label.startswith("long") else {}
-    results.append({**extra,
-        "label": label,
-        "running_after_submit": None if not running else round(running["_recv"] - submitted, 2),
-        "running_alias": running and running["alias"],
-        "completed_after_reply": None if not (completed and done_ui) else round(completed["_recv"] - done_ui, 2),
-        "completed_seen": bool(completed),
-        "turn_seconds": None if not done_ui else round(done_ui - submitted, 1),
-    })
-    return running, completed
+def repo_root():
+    return subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                          cwd=os.path.dirname(os.path.abspath(__file__))).stdout.strip()
 
 
-def scenario_long(s, results):
-    measure_turn(s, LONG_PROMPT, "long turn (sleep 12)", results)
+def redact(text, cwd):
+    return text.replace(cwd, "<scenario dir>").replace(HOME, "~")
 
 
-def scenario_followup(s, results):
-    measure_turn(s, SHORT_PROMPT, "first short turn", results)
+# -- scenarios --------------------------------------------------------------------------------------------
+def scenario_first_long(s):
+    """3a, 3b (first and later turn), 3c, 3e."""
+    launched, marker = s.launch(LONG_PROMPT)
+    running = s.running_after(launched)
+    source_start = iso_to_epoch(running and running.get("statusUpdatedAt"))
+    s.measure("3b", "running, first turn of a new session", "data source writes the start record", source_start,
+              "probe reports running", running)
+    s.measure("3b'", "running, first turn (record only)", "prompt submitted (CLI launched with it)", launched,
+              "probe reports running", running, limit=None)
+    reply = s.reply_seen(marker)
+    completed = s.event_for(lambda e: e["state"] == "completed", launched, 150)
+    end, note = reply, ""
+    if reply is None and completed:
+        end, note = iso_to_epoch(completed.get("statusUpdatedAt")), "reply not found on the screen; data-source completion time used"
+    s.measure("3a", "completed, first turn", "reply visible on the screen", end, "probe reports completed", completed, note=note)
+    turn = completed and completed.get("turnSeconds")
+    s.results.append({"row": "3c", "signal": "turn length, first turn (12 s task)", "start": "turn start in the data source",
+                      "end": "completion in the data source", "value": turn, "limit": ">= 10", "pass": None if turn is None else turn >= 10,
+                      "note": "not a grade requirement"})
+    time.sleep(4)
+    s.note("idle 4 s after completion")
+    pressed, marker2 = s.type_turn(SHORT_PROMPT)
+    left = s.event_for(lambda e: e["state"] != "completed", pressed - 0.2, 30)
+    s.measure("3e", "you return to the session", "Enter pressed in the same process", pressed,
+              "probe reports a state other than completed", left, note=left and f"new state {left['state']}/{left['raw']}" or "")
+    running2 = s.event_for(lambda e: e["state"] == "running", pressed - 0.2, 30)
+    s.measure("3b", "running, later turn", "data source writes the start record",
+              iso_to_epoch(running2 and running2.get("statusUpdatedAt")), "probe reports running", running2)
+    s.measure("3b'", "running, later turn (record only)", "Enter pressed", pressed, "probe reports running", running2, limit=None)
+    reply2 = s.reply_seen(marker2, 120)
+    completed2 = s.event_for(lambda e: e["state"] == "completed", pressed, 120)
+    end2, note2 = reply2, ""
+    if reply2 is None and completed2:
+        end2, note2 = iso_to_epoch(completed2.get("statusUpdatedAt")), "reply not found on the screen; data-source completion time used"
+    s.measure("3a", "completed, later turn", "reply visible on the screen", end2, "probe reports completed", completed2, note=note2)
+
+
+def scenario_abort(s):
+    """3f: manual abort with Esc on the working screen."""
+    launched, _ = s.launch(LONG_PROMPT)
+    running = s.running_after(launched)
+    if running is None:
+        s.failed = "never running"
+        return
     time.sleep(6)
-    s.note("idle 6 s, then new input in the same session")
-    measure_turn(s, SHORT_PROMPT, "follow-up input after completion", results)
+    pressed = s.term.press("esc")
+    s.note("pressed Esc on the working screen", pressed)
+    left = s.event_for(lambda e: e["state"] != "running", pressed - 0.2, 20)
+    s.measure("3f", "manual abort", "Esc pressed", pressed, "probe reports a state other than running", left,
+              note=left and f"reported {left['state']}/{left['raw']}" or "")
+    time.sleep(5)
+    final = [e for e in s.watcher.events if e["alias"] == s.alias]
+    s.note(f"state 5 s later: {final[-1]['state']}/{final[-1]['raw']}" if final else "no events")
 
 
-def scenario_permission(s, results):
-    submitted, offset, _ = s.turn(PERMISSION_PROMPT, "command that needs approval")
-    shown = s.term.wait_for(s.runtime.permission, offset, 60) and s.term.found_at(s.runtime.permission, offset)
-    if shown:
-        s.note("approval prompt visible in the terminal", shown)
-    time.sleep(10)
-    s.note("held at the approval prompt for 10 s")
-    s.term.send_checked(s.runtime.deny_keys)
-    denied = time.time()
-    s.note("declined / cancelled the approval prompt", denied)
-    time.sleep(8)
-    waiting = [e for e in s.watcher.events if e["state"] == "waiting" and e["_recv"] >= submitted]
-    results.append({
-        "label": "approval prompt",
-        "prompt_visible": bool(shown),
-        "waiting_after_prompt": None if not (waiting and shown) else round(waiting[0]["_recv"] - shown, 2),
-        "states_while_prompted": sorted({e["state"] + "/" + e["raw"] for e in s.watcher.events
-                                         if shown and shown <= e["_recv"] <= denied}),
-    })
-
-
-def scenario_abort(s, results):
-    submitted, offset, _ = s.turn(ABORT_PROMPT, "long command to interrupt")
-    running = s.watcher.wait_state({"running"}, submitted - 0.5, 30)
-    time.sleep(6)
-    s.term.send_checked(s.runtime.interrupt_keys)
-    pressed = time.time()
-    s.note("pressed the interrupt key", pressed)
-    after = s.watcher.wait_state({"aborted", "completed", "idle"}, pressed, 20)
-    results.append({
-        "label": "manual interrupt",
-        "running_after_submit": None if not running else round(running["_recv"] - submitted, 2),
-        "state_after_interrupt": after and f"{after['state']}/{after['raw']}",
-        "latency_after_interrupt": None if not after else round(after["_recv"] - pressed, 2),
-    })
-
-
-def scenario_kill(s, results):
-    submitted, offset, _ = s.turn(ABORT_PROMPT, "long command, then kill the CLI process")
-    running = s.watcher.wait_state({"running"}, submitted - 0.5, 30)
+def scenario_kill(s):
+    """3d: the CLI process disappears in the middle of a turn."""
+    launched, _ = s.launch(LONG_PROMPT)
+    running = s.running_after(launched)
+    if running is None:
+        s.failed = "never running"
+        return
     time.sleep(6)
     s.term.kill_group()
     killed = time.time()
     s.note("sent SIGKILL to the CLI process group", killed)
-    after = s.watcher.wait_state({"aborted", "ended"}, killed, 20)
-    time.sleep(3)
-    results.append({
-        "label": "process killed mid-turn",
-        "running_after_submit": None if not running else round(running["_recv"] - submitted, 2),
-        "state_after_kill": after and f"{after['state']}/{after['raw']}",
-        "latency_after_kill": None if not after else round(after["_recv"] - killed, 2),
-    })
+    aborted = s.event_for(lambda e: e["state"] == "aborted", killed - 0.2, 20)
+    s.measure("3d", "process gone mid-turn", "SIGKILL sent", killed, "probe reports aborted", aborted)
+    time.sleep(10)
+    completed = [e for e in s.watcher.events if e["alias"] == s.alias and e["_recv"] >= killed and e["state"] == "completed"]
+    s.results.append({"row": "3d", "signal": "never reported completed after the kill", "start": "SIGKILL sent",
+                      "end": "10 s later", "value": len(completed), "limit": "0", "pass": not completed, "note": ""})
+    if completed:
+        s.failed = "completed reported after the kill"
 
 
-def scenario_subagent(s, results):
-    before = {e["alias"] for e in s.watcher.events}
-    running, completed = measure_turn(s, SUBAGENT_PROMPTS[s.runtime.name], "turn that spawns a sub-agent", results)
-    subs = [e for e in s.watcher.events if e.get("subagent")]
-    new_aliases = {e["alias"] for e in s.watcher.events} - before - {running and running["alias"]}
-    results.append({
-        "label": "sub-agent attribution",
-        "subagent_sessions_seen": len({e["alias"] for e in subs}),
-        "subagents_with_parent": len({e["alias"] for e in subs if e.get("parent")}),
-        "other_new_sessions": len(new_aliases - {e["alias"] for e in subs}),
-    })
+def scenario_permission(s):
+    """Waiting for approval: shown on the screen → probe state (capability, not a grade requirement)."""
+    launched, _ = s.launch(PERMISSION_PROMPT)
+    s.running_after(launched)
+    spec = s.term.wait_screen({"permission", "approval"}, 120)
+    if spec is None:
+        s.failed = "approval prompt never shown"
+        return
+    shown = time.time()
+    s.note("approval prompt on the screen", shown)
+    waiting = s.event_for(lambda e: e["state"] == "waiting", shown - 5, 12)
+    time.sleep(max(0, shown + 10 - time.time()))
+    s.note("held at the approval prompt for 10 s")
+    mine = [e for e in s.watcher.events if e["alias"] == s.alias]
+    during = [e for e in mine if e["_recv"] < shown][-1:] + [e for e in mine if e["_recv"] >= shown]
+    states = list(dict.fromkeys(f"{e['state']}/{e['raw']}" for e in during))
+    s.measure("waiting", "waiting for approval", "approval prompt on the screen", shown, "probe reports waiting", waiting,
+              limit=None, note="states while the prompt was shown: " + ", ".join(states))
+    pressed = s.term.press("esc")
+    s.note("declined with Esc", pressed)
+    time.sleep(5)
 
 
-SCENARIOS = {
-    "long": scenario_long, "followup": scenario_followup, "permission": scenario_permission,
-    "abort": scenario_abort, "kill": scenario_kill, "subagent": scenario_subagent,
-}
+SCENARIOS = {"first-long": scenario_first_long, "abort": scenario_abort, "kill": scenario_kill,
+             "permission": scenario_permission}
 
 
-def version_of(runtime):
-    try:
-        out = subprocess.run(runtime.version_argv, capture_output=True, text=True, timeout=20).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return "unknown"
-    match = re.search(r"\d+\.\d+\.\d+[\w.-]*", out)
-    return match.group(0) if match else "unknown"
-
-
-def render(runtime, scenario, session, results):
-    lines = [f"# {runtime.title} · {scenario}", ""]
-    lines.append(f"- runtime version: `{version_of(runtime)}`")
-    lines.append(f"- recorded: {time.strftime('%Y-%m-%d', time.gmtime(session.t0))} (times below are seconds after launch)")
-    lines.append("- probe: `atm-probe watch --match-cwd <scenario dir> --interval 0.25`; aliases are per-run, ids and paths are never logged")
-    lines.append("")
-    lines.append("## Driver actions")
-    lines.append("")
-    lines.extend(f"- t+{t:.2f}s {action}" for t, action in session.log)
-    lines.append("")
-    lines.append("## Probe observations")
-    lines.append("")
-    lines.append("lag = when the probe saw the change minus the data source's own timestamp for it"
-                 " (registry `statusUpdatedAt`, rollout event time, `last_modified_time`).")
-    lines.append("")
-    lines.append("| t (s) | event | session | entry (raw) | state | raw status | lag (s) | alive | sub-agent | parent |")
-    lines.append("| --: | :-- | :-- | :-- | :-- | :-- | --: | :-- | :-- | :-- |")
-    for e in session.watcher.events:
-        alive = {True: "yes", False: "no", None: "n/a"}[e.get("alive")]
+# -- output -----------------------------------------------------------------------------------------------
+def render_scenario(batch, s, version):
+    lines = [f"# {batch.runtime.title} · {s.name}", ""]
+    lines.append(f"- runtime version: `{version}`")
+    lines.append(f"- recorded: {time.strftime('%Y-%m-%d', time.gmtime(s.t0))}; times are seconds after the probe started")
+    lines.append(f"- probe: `atm-probe watch --match-cwd <scenario dir> --interval {WATCH_INTERVAL}`; aliases are per run")
+    lines.append(f"- input: first prompt as a command-line argument; later keys only through the screen gate "
+                 f"({s.term.bytes_written} byte(s) written in this scenario)")
+    if s.term.stopped:
+        lines.append(f"- **screen gate stopped the CLI**: {s.term.stopped}")
+    lines += ["", "## Measurements", "", "| row | signal | start | end | value (s) | limit | result | note |",
+              "| :-- | :-- | :-- | :-- | --: | :-- | :-- | :-- |"]
+    for r in s.results:
+        result = {True: "pass", False: "**fail**", None: "-"}[r["pass"]]
+        limit = "-" if r["limit"] is None else (f"<= {r['limit']:g}" if isinstance(r["limit"], float) else r["limit"])
+        value = "-" if r["value"] is None else r["value"]
+        lines.append(f"| {r['row']} | {r['signal']} | {r['start']} | {r['end']} | {value} | {limit} | {result} | {r['note']} |")
+    lines += ["", "## Driver actions", ""]
+    lines += [f"- t+{t:.2f}s {text}" for t, text in s.log]
+    lines += ["", "## Probe observations", "",
+              "lag = when the probe saw the change minus the data source's own timestamp for it.", "",
+              "| t (s) | event | session | entry (raw) | state | raw status | lag (s) | alive | turn (s) |",
+              "| --: | :-- | :-- | :-- | :-- | :-- | --: | :-- | --: |"]
+    for e in s.watcher.events:
         lag = "-"
-        if e.get("statusUpdatedAt") and e["event"] != "initial":
-            source = datetime.datetime.fromisoformat(e["statusUpdatedAt"].replace("Z", "+00:00")).timestamp()
-            if 0 <= e["_recv"] - source < 60:
-                lag = f"{e['_recv'] - source:.2f}"
-        lines.append(
-            f"| {e['_recv'] - session.t0:.2f} | {e['event']} | {e['alias']} | {e['entry']} ({e['entryRaw']}) | "
-            f"{e['state']} | {e['raw']} | {lag} | {alive} | {'yes' if e.get('subagent') else 'no'} | {e.get('parent') or '-'} |"
-        )
-    lines.append("")
-    lines.append("## Measurements")
-    lines.append("")
-    for r in results:
-        label = r.pop("label")
-        parts = ", ".join(f"{k}={json.dumps(v)}" for k, v in r.items())
-        lines.append(f"- {label}: {parts}")
-    lines.append("")
-    return "\n".join(lines)
+        source = iso_to_epoch(e.get("statusUpdatedAt"))
+        if source and e["event"] != "initial" and 0 <= e["_recv"] - source < 60:
+            lag = f"{e['_recv'] - source:.2f}"
+        alive = {True: "yes", False: "no", None: "n/a"}[e.get("alive")]
+        turn = e.get("turnSeconds")
+        lines.append(f"| {e['_recv'] - s.t0:.2f} | {e['event']} | {e['alias']} | {e['entry']} ({e['entryRaw']}) | "
+                     f"{e['state']} | {e['raw']} | {lag} | {alive} | {'-' if turn is None else turn} |")
+    return "\n".join(lines) + "\n"
 
 
-class PrintSession:
-    """Runs each turn as a separate `-p` process in one temporary folder."""
-
-    def __init__(self, name, probe):
-        self.spec = PRINT_RUNTIMES[name]
-        self.name = name
-        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="atm-scenario-"))
-        subprocess.run(["git", "init", "-q"], cwd=self.tmp, check=True)
-        self.env = {k: os.environ[k] for k in KEEP_ENV if k in os.environ}
-        self.t0 = time.time()
-        self.turns = 0
-        self.log = []
-        self.watcher = Watcher(probe, self.tmp, 900)
-        time.sleep(1.0)
-
-    rel = Session.rel
-    note = Session.note
-
-    def run(self, prompt, label, cont=False, signal_after=None, sig=None):
-        word = CODEWORDS[self.turns % len(CODEWORDS)]
-        self.turns += 1
-        # `-p` takes the prompt as its value, so options go before it.
-        argv = self.spec["argv"] + (self.spec["continue"] if cont else []) + self.spec["prompt_flag"] + [prompt.format(word=word)]
-        out = []
-        proc = subprocess.Popen(argv, cwd=self.tmp, env=self.env, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, text=True,
-                                start_new_session=True)
-        started = time.time()
-        self.note(f"start process ({label}){' with --continue' if cont else ''}", started)
-        seen = {}
-
-        def pump():
-            for line in proc.stdout:
-                out.append(line)
-                if "marker" not in seen and f"ATM_{word}" in line:
-                    seen["marker"] = time.time()
-        reader = threading.Thread(target=pump, daemon=True)
-        reader.start()
-        signalled = None
-        if signal_after is not None:
-            if self.watcher.wait_state({"running"}, started - 0.5, 30):
-                time.sleep(signal_after)
-            if proc.poll() is None:
-                os.killpg(proc.pid, sig)
-                signalled = time.time()
-                self.note(f"sent {signal.Signals(sig).name} to the process group", signalled)
-        try:
-            proc.wait(timeout=180)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-        ended = time.time()
-        reader.join(timeout=5)
-        if "marker" in seen:
-            self.note("reply marker printed", seen["marker"])
-        self.note(f"process exited (code {proc.returncode})", ended)
-        self.last_reply = seen.get("marker")
-        return started, ended, signalled
-
-    def finish(self):
-        time.sleep(3)
-        self.watcher.stop()
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-
-def ac3_fields(s, started, done):
-    if not getattr(s, "poller", None):
-        return {}
-    time.sleep(6)  # let the poller take samples after the end of the turn
-    running, missed_running = s.poller.first("running", started)
-    completed, missed_completed = s.poller.first("completed", done) if done else (None, 0)
-    return {
-        "ac3_snapshot_running_after_start": None if not running else round(running - started, 2),
-        "ac3_snapshots_without_running_before_that": missed_running,
-        "ac3_snapshot_completed_after_end": None if not completed else round(completed - done, 2),
-        "ac3_snapshots_without_completed_before_that": missed_completed,
-    }
-
-
-def print_turn(s, prompt, label, results, cont=False):
-    started, ended, _ = s.run(prompt, label, cont)
-    reply = s.last_reply
-    running = s.watcher.wait_state({"running"}, started - 0.5, 1)
-    # The reply is printed when the turn ends; the process may linger a few seconds afterwards.
-    completed = s.watcher.wait_state({"completed", "idle"}, (reply or ended) - 5, 15)
-    extra = ac3_fields(s, started, reply) if label.startswith("long") else {}
-    results.append({**extra,
-        "label": label,
-        "running_after_start": None if not running else round(running["_recv"] - started, 2),
-        "state_after_reply": completed and f"{completed['state']}/{completed['raw']}",
-        "settled_after_reply": None if not (completed and reply) else round(completed["_recv"] - reply, 2),
-        "reply_after_start": None if not reply else round(reply - started, 1),
-        "process_seconds": round(ended - started, 1),
-    })
-
-
-def print_signal(s, label, sig, results):
-    started, ended, signalled = s.run(ABORT_PROMPT, label, signal_after=6, sig=sig)
-    running = s.watcher.wait_state({"running"}, started - 0.5, 1)
-    after = s.watcher.wait_state({"aborted", "completed", "idle", "ended"}, (signalled or ended), 20)
-    results.append({
-        "label": label,
-        "running_after_start": None if not running else round(running["_recv"] - started, 2),
-        "state_after_signal": after and f"{after['state']}/{after['raw']}",
-        "latency_after_signal": None if not (after and signalled) else round(after["_recv"] - signalled, 2),
-    })
-
-
-def print_subagent(s, results):
-    before = {e["alias"] for e in s.watcher.events}
-    print_turn(s, SUBAGENT_PROMPTS[s.name.split("-")[0]], "turn that spawns a sub-agent", results)
-    subs = [e for e in s.watcher.events if e.get("subagent")]
-    results.append({
-        "label": "sub-agent attribution",
-        "subagent_sessions_seen": len({e["alias"] for e in subs}),
-        "subagents_with_parent": len({e["alias"] for e in subs if e.get("parent")}),
-        "new_sessions_total": len({e["alias"] for e in s.watcher.events} - before),
-    })
-
-
-PRINT_SCENARIOS = {
-    "subagent": print_subagent,
-    "long": lambda s, r: print_turn(s, LONG_PROMPT, "long turn (sleep 12)", r),
-    "followup": lambda s, r: (print_turn(s, SHORT_PROMPT, "first short turn", r), time.sleep(6),
-                              print_turn(s, SHORT_PROMPT, "follow-up input via --continue", r, cont=True)),
-    "abort": lambda s, r: print_signal(s, "SIGINT mid-turn (Ctrl-C)", signal.SIGINT, r),
-    "kill": lambda s, r: print_signal(s, "SIGKILL mid-turn", signal.SIGKILL, r),
-}
-
-
-def main_print(args):
-    session = PrintSession(args.runtime, os.path.abspath(args.probe))
-    session.poller = SnapshotPoller(session.tmp) if args.ac3 else None
-    results = []
-    try:
-        for name in args.scenarios:
-            if name not in PRINT_SCENARIOS:
-                raise SystemExit(f"{name} is not available in print mode")
-            PRINT_SCENARIOS[name](session, results)
-            time.sleep(2)
-    finally:
-        if session.poller:
-            session.poller.stop()
-        session.finish()
-
-    class Meta:
-        title = f"{args.runtime} (non-interactive, one process per turn)"
-        version_argv = PRINT_RUNTIMES[args.runtime]["version"]
-    with open(args.out, "w") as handle:
-        handle.write(render(Meta, "+".join(args.scenarios), session, results))
-    print(f"wrote {args.out}")
+def render_batch(batch, version, before, after, scenario_names):
+    lines = [f"# {batch.runtime.title} · batch {batch.marker}", ""]
+    lines.append(f"- runtime version: `{version}`; recorded {time.strftime('%Y-%m-%d', time.gmtime())}")
+    lines.append(f"- scenarios: {', '.join(scenario_names)}")
+    lines += ["", "## Launch commands", ""]
+    lines += [f"- `{c}`" for c in batch.commands]
+    lines += ["", "## AC4a: guarded files (SHA-256 before and after the batch)", "", "| file | before | after | same |",
+              "| :-- | :-- | :-- | :-- |"]
+    for path in GUARDED_FILES:
+        lines.append(f"| `{path}` | `{before[path]}` | `{after[path]}` | {'yes' if before[path] == after[path] else '**no**'} |")
+    lines += ["", "## Safety checks", ""]
+    lines += [f"- {({True: 'PASS', False: 'FAIL', None: 'INFO'})[ok]} {text}" for ok, text in batch.safety]
+    lines += ["", "## Scenario results", ""]
+    lines += [f"- {name}: {'pass' if not reason else 'FAIL: ' + reason}" for name, reason in batch.scenario_results]
+    return "\n".join(lines) + "\n"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("runtime", choices=sorted(RUNTIMES) + sorted(PRINT_RUNTIMES))
-    parser.add_argument("scenarios", nargs="+", choices=sorted(SCENARIOS))
-    parser.add_argument("--out", required=True)
+    parser.add_argument("runtime", choices=sorted(RUNTIMES))
+    parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--scenarios", nargs="+", choices=list(SCENARIOS), default=list(SCENARIOS))
+    parser.add_argument("--claude-trusted-parent", help="existing folder that Claude Code already trusts (claude only)")
+    parser.add_argument("--codex-model", default="gpt-6.2-astra",
+                        help="model for the isolated Codex config (codex only; default: one Codex CLI 0.167 accepts with a ChatGPT sign-in)")
     parser.add_argument("--probe", default=".build/debug/atm-probe")
-    parser.add_argument("--debug-dir", help="keep raw terminal output here for debugging (never commit it)")
-    parser.add_argument("--ac3", action="store_true", help="also poll `swift run atm-probe snapshot --json`")
+    parser.add_argument("--debug-dir", help="raw terminal output and stop screens, for local debugging only (never commit)")
     args = parser.parse_args()
-    if args.runtime in PRINT_RUNTIMES:
-        return main_print(args)
-    runtime = RUNTIMES[args.runtime]
-    label = "+".join(args.scenarios)
-    session = Session(runtime, os.path.abspath(args.probe), args.debug_dir, label)
-    session.poller = SnapshotPoller(session.tmp) if args.ac3 else None
-    results = []
+    if args.runtime == "claude" and not (args.claude_trusted_parent and os.path.isdir(args.claude_trusted_parent)):
+        raise SystemExit("--claude-trusted-parent must be an existing folder that Claude Code already trusts")
+    if not os.access(args.probe, os.X_OK):
+        raise SystemExit(f"{args.probe} not found; run swift build first")
+    os.makedirs(args.out_dir, exist_ok=True)
+    if args.debug_dir:
+        os.makedirs(args.debug_dir, exist_ok=True)
+
+    batch = Batch(args)
+    batch.scenario_results = []
+    before = {p: sha256(os.path.expanduser(p)) for p in GUARDED_FILES}
+    print("guarded files before:", json.dumps(before, indent=1))
+    written = []
     try:
-        session.start()
+        if args.runtime == "codex":
+            batch.codex_home = CodexHome(args.codex_model).__enter__()
+        version = batch.version()
         for name in args.scenarios:
-            SCENARIOS[name](session, results)
+            s = Scenario(batch, name)
+            try:
+                SCENARIOS[name](s)
+            except screen_gate.UnsafeScreen as error:
+                s.failed = f"screen gate: {error}"
+            finally:
+                s.close()
+            if s.term.stopped and not s.failed:
+                s.failed = f"screen gate: {s.term.stopped}"
+            batch.scenario_results.append((name, s.failed))
+            path = os.path.join(args.out_dir, f"{batch.runtime.log_prefix}-{name}.md")
+            with open(path, "w") as handle:
+                handle.write(render_scenario(batch, s, version))
+            written.append(path)
+            print(f"{name}: {'pass' if not s.failed else 'FAIL: ' + s.failed} -> {path}")
             time.sleep(2)
-    except UnsafeScreen as error:
-        session.note(f"STOPPED: {error}")
-        print(f"stopped: {error}", file=sys.stderr)
+        if batch.codex_home:
+            inside = batch.codex_home.marker_hits(batch.marker)
+            real = count_marker(os.path.join(HOME, ".codex", "sessions"), batch.marker) + \
+                count_marker(os.path.join(HOME, ".codex", "session_index.jsonl"), batch.marker)
+            batch.safety.append((inside > 0, f"S.1 the run marker is in {inside} session file(s) inside the temporary CODEX_HOME"))
+            batch.safety.append((real == 0, f"S.1 the run marker is in {real} file(s) under the real ~/.codex/sessions and session_index.jsonl"))
+            batch.safety.append((all(c.startswith("CODEX_HOME=<tmp>/atm-codex-home-") for c in batch.commands),
+                                 f"S.1 all {len(batch.commands)} codex launch command(s) carry CODEX_HOME=<temporary folder>"))
     finally:
-        if session.poller:
-            session.poller.stop()
-        if session.term.alive():
-            session.finish()
-        else:
-            time.sleep(3)
-            session.watcher.stop()
-            session.term.close()
-            shutil.rmtree(session.tmp, ignore_errors=True)
-    with open(args.out, "w") as handle:
-        handle.write(render(runtime, label, session, results))
-    print(f"wrote {args.out}")
+        if batch.codex_home:
+            batch.codex_home.cleanup()
+    if batch.codex_home:
+        r = batch.codex_home.result
+        repo_status = subprocess.run(["git", "status", "--porcelain", "--ignored"], capture_output=True, text=True).stdout
+        home = os.path.realpath(batch.codex_home.path)
+        outside = all(not home.startswith(os.path.realpath(p) + os.sep) for p in (repo_root(), os.getcwd(), os.path.dirname(repo_root())))
+        batch.safety.append((r.get("copy_mode") == "0o600" and outside,
+                             f"S.2 auth.json copy created with mode {r.get('copy_mode')} in the system temporary directory, "
+                             f"{'outside' if outside else '**inside**'} the repository and the working directory"))
+        batch.safety.append((r.get("removed") is True, "S.2 temporary CODEX_HOME, including the auth.json copy, removed at exit"))
+        batch.safety.append(("auth.json" not in repo_status, "S.2 no auth.json in `git status --porcelain --ignored`"))
+        same = r.get("copy_sha_end") == r.get("original_sha_end")
+        batch.safety.append((True, f"S.2 auth.json copy at the end {'is identical to' if same else '**differs from**'} the original "
+                                   f"(original {'unchanged' if r.get('original_sha_start') == r.get('original_sha_end') else 'changed'} during the batch); the copy was not written back"))
+    after = {p: sha256(os.path.expanduser(p)) for p in GUARDED_FILES}
+    print("guarded files after:", json.dumps(after, indent=1))
+    batch.safety.insert(0, (before == after, "AC4a the three guarded files are byte-for-byte identical before and after"))
+
+    if args.runtime == "claude":
+        batch.safety.append((None, claude_writes(batch.marker)))
+    batch_path = os.path.join(args.out_dir, f"{batch.runtime.log_prefix}-batch.md")
+    # The batch log is checked too: it is rendered once to search it, then rendered again with the result.
+    values = [v.encode() for v in secret_values()]
+    files = written + ([os.path.join(args.debug_dir, f) for f in os.listdir(args.debug_dir)] if args.debug_dir else [])
+    contents = [render_batch(batch, version, before, after, args.scenarios).encode()]
+    for path in files:
+        with open(path, "rb") as handle:
+            contents.append(handle.read())
+    leaked = sum(v in content for content in contents for v in values)
+    batch.safety.append((leaked == 0, f"S.2 no auth.json value appears in the logs ({len(written) + 1} log file(s)"
+                                      f"{' and the debug folder' if args.debug_dir else ''} searched)"))
+    with open(batch_path, "w") as handle:
+        handle.write(render_batch(batch, version, before, after, args.scenarios))
+    for ok, text in batch.safety:
+        print(({True: "PASS ", False: "FAIL ", None: "INFO "})[ok] + text)
+    if any(ok is False for ok, _ in batch.safety):
+        return 3
+    return 1 if any(reason for _, reason in batch.scenario_results) else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -42,6 +42,9 @@ public struct RedactedSession: Codable, Equatable, Sendable {
     public var startedAt: String?
     public var statusUpdatedAt: String?
     public var lastUserInputAt: String?
+    public var turnStartedAt: String?
+    /// Length of the finished turn by data-source timestamps (turn start → completion); only for `completed`.
+    public var turnSeconds: Double?
 }
 
 public struct SourceSummary: Codable, Equatable, Sendable {
@@ -121,12 +124,19 @@ public final class ProbeSet {
                     parent: session.parentSessionID.map { redactor.alias(runtime: session.runtime, id: $0) },
                     startedAt: session.startedAt.map(isoString),
                     statusUpdatedAt: session.statusUpdatedAt.map(isoString),
-                    lastUserInputAt: session.lastUserInputAt.map(isoString)
+                    lastUserInputAt: session.lastUserInputAt.map(isoString),
+                    turnStartedAt: session.turnStartedAt.map(isoString),
+                    turnSeconds: turnSeconds(session)
                 ))
             }
         }
         return SnapshotReport(takenAt: isoString(now), sources: sources, sessions: sessions)
     }
+}
+
+func turnSeconds(_ session: SessionObservation) -> Double? {
+    guard session.state == .completed, let start = session.turnStartedAt, let end = session.statusUpdatedAt else { return nil }
+    return (end.timeIntervalSince(start) * 1000).rounded() / 1000
 }
 
 extension Redactor {

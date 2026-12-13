@@ -56,6 +56,30 @@ import Testing
         #expect(probe.observe()[0].sessions.session(uuid(101))?.state == .aborted)
     }
 
+    @Test func remembersWhenTheTurnStarted() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("atm-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        func write(_ status: String, at ms: Int) throws {
+            let record = #"{"pid":4242,"sessionId":"\#(uuid(401))","cwd":"/work/demo","startedAt":1768471200000,"status":"\#(status)","statusUpdatedAt":\#(ms)}"#
+            try Data(record.utf8).write(to: root.appendingPathComponent("4242.json"))
+        }
+        let probe = ClaudeRegistryProbe(root: root, processes: StubProcesses(alive: [4242]))
+        func observe() -> SessionObservation? { probe.observe()[0].sessions.session(uuid(401)) }
+        let busy = Date(timeIntervalSince1970: 1_768_471_210)
+
+        try write("busy", at: 1_768_471_210_000)
+        #expect(observe()?.turnStartedAt == busy)
+        try write("waiting", at: 1_768_471_215_000)   // a permission prompt does not start a new turn
+        #expect(observe()?.turnStartedAt == busy)
+        try write("idle", at: 1_768_471_223_500)
+        let done = try #require(observe())
+        #expect(done.state == .completed)
+        #expect(done.turnStartedAt == busy)
+        #expect(turnSeconds(done) == 13.5)
+        try write("busy", at: 1_768_471_300_000)       // next turn
+        #expect(observe()?.turnStartedAt == Date(timeIntervalSince1970: 1_768_471_300))
+    }
+
     @Test func procStartIsAcceptedInUTC() {
         var stub = processes
         stub.startTimes[1001] = Date(timeIntervalSince1970: 1_768_471_200) // Thu Jan 15 10:00:00 2026 UTC

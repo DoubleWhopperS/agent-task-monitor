@@ -1,27 +1,27 @@
-# claude CLI (interactive) · kill
+# Claude Code CLI (interactive) · kill
 
-- runtime version: `2.1.345`
-- recorded: 2026-12-11 (times below are seconds after launch)
-- probe: `atm-probe watch --match-cwd <scenario dir> --interval 0.25`; aliases are per-run, ids and paths are never logged
-
-## Driver actions
-
-- t+1.02s launch CLI
-- t+3.81s dismissed the start-up prompt
-- t+8.64s CLI ready
-- t+9.52s submit prompt (long command, then kill the CLI process)
-- t+16.56s sent SIGKILL to the CLI process group
-
-## Probe observations
-
-lag = when the probe saw the change minus the data source's own timestamp for it (registry `statusUpdatedAt`, rollout event time, `last_modified_time`).
-
-| t (s) | event | session | entry (raw) | state | raw status | lag (s) | alive | sub-agent | parent |
-| --: | :-- | :-- | :-- | :-- | :-- | --: | :-- | :-- | :-- |
-| 6.10 | appeared | s1 | cli (cli) | idle | idle | 1.91 | yes | no | - |
-| 10.44 | change | s1 | cli (cli) | running | busy | 0.83 | yes | no | - |
-| 17.48 | change | s1 | cli (cli) | aborted | busy | 7.86 | no | no | - |
+- runtime version: `2.1.346`
+- recorded: 2026-12-13; times are seconds after the probe started
+- probe: `atm-probe watch --match-cwd <scenario dir> --interval 0.5`; aliases are per run
+- input: first prompt as a command-line argument; later keys only through the screen gate (0 byte(s) written in this scenario)
 
 ## Measurements
 
-- process killed mid-turn: running_after_submit=0.92, state_after_kill="aborted/busy", latency_after_kill=0.92
+| row | signal | start | end | value (s) | limit | result | note |
+| :-- | :-- | :-- | :-- | --: | :-- | :-- | :-- |
+| 3d | process gone mid-turn | SIGKILL sent | probe reports aborted | 0.08 | <= 5 | pass |  |
+| 3d | never reported completed after the kill | SIGKILL sent | 10 s later | 0 | 0 | pass |  |
+
+## Driver actions
+
+- t+0.00s launched the CLI with the first prompt as an argument (no keys)
+- t+6.58s sent SIGKILL to the CLI process group
+
+## Probe observations
+
+lag = when the probe saw the change minus the data source's own timestamp for it.
+
+| t (s) | event | session | entry (raw) | state | raw status | lag (s) | alive | turn (s) |
+| --: | :-- | :-- | :-- | :-- | :-- | --: | :-- | --: |
+| 0.55 | appeared | s1 | cli (cli) | running | busy | 0.23 | yes | - |
+| 6.66 | change | s1 | cli (cli) | aborted | busy | 6.34 | no | - |

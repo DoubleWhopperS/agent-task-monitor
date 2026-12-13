@@ -144,6 +144,8 @@ struct WatchEvent: Encodable {
     var parent: String?
     var statusUpdatedAt: String?
     var lastUserInputAt: String?
+    var turnStartedAt: String?
+    var turnSeconds: Double?
 }
 
 func watch(_ options: Options) {
@@ -158,7 +160,8 @@ func watch(_ options: Options) {
             t: isoString(now), elapsed: (now.timeIntervalSince(start) * 1000).rounded() / 1000, event: event,
             alias: session.alias, runtime: session.runtime, entry: session.entry, entryRaw: session.entryRaw,
             state: session.state, raw: session.raw, alive: session.alive, subagent: session.subagent,
-            parent: session.parent, statusUpdatedAt: session.statusUpdatedAt, lastUserInputAt: session.lastUserInputAt
+            parent: session.parent, statusUpdatedAt: session.statusUpdatedAt, lastUserInputAt: session.lastUserInputAt,
+            turnStartedAt: session.turnStartedAt, turnSeconds: session.turnSeconds
         ), pretty: false)
     }
     while Date().timeIntervalSince(start) < options.duration {

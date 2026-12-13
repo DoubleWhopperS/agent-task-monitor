@@ -84,6 +84,24 @@ import Testing
         #expect(probe.observe()[0].sessions.session(uuid(202))?.state == .completed)
     }
 
+    @Test func turnStartIsTheEarliestRecordOfTheTurn() {
+        var summary = CodexRolloutProbe.Summary()
+        func fold(_ time: String, _ type: String) {
+            CodexRolloutProbe.fold(line: Data(#"{"timestamp":"2026-01-15T10:00:\#(time)Z","type":"event_msg","payload":{"type":"\#(type)"}}"#.utf8), into: &summary)
+        }
+        func at(_ time: String) -> Date? { CodexRolloutProbe.parseTimestamp("2026-01-15T10:00:\(time)Z") }
+        fold("05.000", "task_started")
+        fold("05.200", "user_message")
+        fold("19.000", "task_complete")
+        #expect(summary.turnStartedAt == at("05.000"))
+        fold("30.000", "user_message")
+        fold("30.100", "task_started")
+        #expect(summary.turnStartedAt == at("30.000"))
+        fold("40.000", "turn_aborted")
+        fold("50.000", "task_started")
+        #expect(summary.turnStartedAt == at("50.000"))
+    }
+
     @Test func approvalRequestClearsWhenTheTurnMovesOn() {
         var summary = CodexRolloutProbe.Summary()
         CodexRolloutProbe.fold(line: Data(#"{"timestamp":"2026-01-15T10:00:05.000Z","type":"event_msg","payload":{"type":"task_started"}}"#.utf8), into: &summary)

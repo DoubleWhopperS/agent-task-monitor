@@ -19,6 +19,9 @@ public final class CodexRolloutProbe: SessionProbe {
         var lastUserInputAt: Date?
         /// A request-for-user event is the latest thing that happened in the turn.
         var waitingOpen = false
+        /// Earliest `user_message` / `task_started` timestamp of the current or last turn.
+        var turnStartedAt: Date?
+        var turnOpen = false
     }
 
     private struct Cached {
@@ -89,7 +92,8 @@ public final class CodexRolloutProbe: SessionProbe {
                 statusUpdatedAt: summary.lastLifecycleAt,
                 lastUserInputAt: summary.lastUserInputAt,
                 parentSessionID: summary.parentID,
-                isSubagent: summary.isSubagent
+                isSubagent: summary.isSubagent,
+                turnStartedAt: summary.turnStartedAt
             ))
         }
         let status: SourceStatus = (seen > 0 && unreadable == seen) ? .readLimited("rollout format not recognised") : .ok
@@ -229,6 +233,16 @@ public final class CodexRolloutProbe: SessionProbe {
             if summary.parentID != nil { summary.isSubagent = true }
         case "event_msg":
             guard let eventType = payload["type"] as? String else { return }
+            if eventType == "task_started" || eventType == "user_message" {
+                if !summary.turnOpen {
+                    summary.turnStartedAt = timestamp
+                    summary.turnOpen = true
+                } else if let timestamp, let start = summary.turnStartedAt, timestamp < start {
+                    summary.turnStartedAt = timestamp
+                }
+            } else if eventType == "task_complete" || eventType == "turn_aborted" {
+                summary.turnOpen = false
+            }
             if lifecycleTypes.contains(eventType) {
                 summary.lastLifecycle = eventType
                 summary.lastLifecycleAt = timestamp
