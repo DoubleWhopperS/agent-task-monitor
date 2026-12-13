@@ -4,6 +4,7 @@ import Foundation
 /// - `ledger.json`: the 「等你处理」 ledger
 /// - `notifications.jsonl`: one line per notification request (no project names)
 /// - `state.json`: the latest snapshot, read by `atm-probe dump-state`
+/// - `preferences.json`: the user's settings
 public final class StateStore: @unchecked Sendable {
     public let directory: URL
 
@@ -19,10 +20,13 @@ public final class StateStore: @unchecked Sendable {
     public var ledgerURL: URL { directory.appendingPathComponent("ledger.json") }
     public var notificationsURL: URL { directory.appendingPathComponent("notifications.jsonl") }
     public var stateURL: URL { directory.appendingPathComponent("state.json") }
+    public var preferencesURL: URL { directory.appendingPathComponent("preferences.json") }
 
     struct LedgerFile: Codable {
         var version = 1
         var entries: [AttentionEntry]
+        /// The last 「清空」 of 「近期已处理」: entries handled before it are no longer shown.
+        var clearedAt: Date?
     }
 
     /// Dates are kept as ISO 8601 UTC with milliseconds, the precision of the data sources' own times, so a
@@ -104,8 +108,14 @@ public final class StateStore: @unchecked Sendable {
         return entry
     }
 
-    public func saveLedger(_ entries: [AttentionEntry]) {
-        write(LedgerFile(entries: entries), to: ledgerURL)
+    public func saveLedger(_ entries: [AttentionEntry], clearedAt: Date? = nil) {
+        write(LedgerFile(entries: entries, clearedAt: clearedAt), to: ledgerURL)
+    }
+
+    /// When 「近期已处理」 was last cleared; nil when never (or in a file from an older version).
+    public func loadLedgerClearedAt() -> Date? {
+        guard let data = try? Data(contentsOf: ledgerURL) else { return nil }
+        return (try? Self.decoder.decode(LedgerFile.self, from: data))?.clearedAt
     }
 
     // MARK: - Notification requests
@@ -148,6 +158,19 @@ public final class StateStore: @unchecked Sendable {
     public func loadSnapshot() -> MonitorSnapshot? {
         guard let data = try? Data(contentsOf: stateURL) else { return nil }
         return try? Self.decoder.decode(MonitorSnapshot.self, from: data)
+    }
+
+    // MARK: - Preferences
+
+    /// The saved settings, or the defaults when there are none or the file cannot be read.
+    public func loadPreferences() -> Preferences {
+        guard let data = try? Data(contentsOf: preferencesURL),
+              let preferences = try? Self.decoder.decode(Preferences.self, from: data) else { return .default }
+        return preferences
+    }
+
+    public func savePreferences(_ preferences: Preferences) {
+        write(preferences, to: preferencesURL)
     }
 
     // MARK: - Helpers

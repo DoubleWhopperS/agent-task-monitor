@@ -2,11 +2,12 @@ import AppKit
 import MonitorCore
 import SwiftUI
 
-/// `--render-demo DIR`: draws the demo panel, the Runtime status page and the three menu bar icons
-/// offscreen and writes them as PNG. Synthetic data only; no screen capture.
+/// `--render-demo DIR`: draws the demo panel, the Runtime status page, the settings page and the three
+/// menu bar icons offscreen and writes them as PNG. With `--privacy` only the panel changes, so only
+/// `panel-privacy.png` is written. Synthetic data only; no screen capture.
 @MainActor
 enum DemoRenderer {
-    static func render(to directory: URL) -> Int32 {
+    static func render(to directory: URL, privacy: Bool) -> Int32 {
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {
@@ -32,10 +33,22 @@ enum DemoRenderer {
             }
         }
 
-        write(PanelView(model: AppModel(demo: DemoData.snapshot(), now: DemoData.now), rendering: true), "panel.png")
-        let status = AppModel(demo: DemoData.snapshot(), now: DemoData.now)
+        func model(privacy: Bool = false) -> AppModel {
+            var preferences = Preferences.default
+            preferences.privacyMode = privacy
+            return AppModel(demo: DemoData.snapshot(), now: DemoData.now, preferences: preferences)
+        }
+        if privacy {
+            write(PanelView(model: model(privacy: true), rendering: true), "panel-privacy.png")
+            return failures == 0 ? 0 : 1
+        }
+        write(PanelView(model: model(), rendering: true), "panel.png")
+        let status = model()
         status.page = .status
         write(PanelView(model: status, rendering: true), "status.png")
+        let settings = model()
+        settings.page = .settings
+        write(PanelView(model: settings, rendering: true), "settings.png")
         let icons: [(MenuBarState, String)] = [(.idle, "menubar-idle.png"), (.running(4), "menubar-running.png"), (.attention(3), "menubar-attention.png")]
         for (state, name) in icons {
             write(MenuBarIconView(state: state), name)

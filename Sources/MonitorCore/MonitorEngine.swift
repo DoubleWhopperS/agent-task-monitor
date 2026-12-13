@@ -13,6 +13,8 @@ public struct NotificationRequest: Codable, Equatable, Sendable {
     /// When the entry entered 「等你处理」; `at - enteredAt` is how long it has waited.
     public var enteredAt: Date
     public var at: Date
+    /// Play the notification sound (the 「提示音」 setting).
+    public var sound: Bool = true
 }
 
 /// What the user did with a notification.
@@ -69,6 +71,10 @@ public struct RunningItem: Codable, Equatable, Identifiable, Sendable {
     public var lastActiveAt: Date?
     /// Active subagent sessions folded into this card.
     public var subagents: Int
+    /// Task title and latest step, for a data source that records them as metadata. None of the current
+    /// sources does (conversation text is never read), so live cards have neither; demo data does.
+    public var title: String? = nil
+    public var summary: String? = nil
 }
 
 public struct MonitorSnapshot: Codable, Equatable, Sendable {
@@ -117,8 +123,10 @@ public struct MonitorSnapshot: Codable, Equatable, Sendable {
 ///   keeps old sessions out when the app starts). A waiting session does. A known session that stayed done
 ///   but whose status time moved ran a whole turn between two polls; it enters only when the polls were at
 ///   least `shortTurn` apart (restart, sleep), since a closer pair can only hide a shorter turn.
-/// - One notification when an entry is created, reminders at `reminderOffsets` after it, at most one per
-///   tick. Handling an entry stops its reminders.
+/// - One notification when an entry is created, reminders at `Preferences.reminderOffsets` after it, at
+///   most one per tick. Handling an entry stops its reminders. While muted nothing is sent; reminders that
+///   come due meanwhile are skipped. Handled entries are kept `Preferences.handledRetention`.
+/// - Where each session is (`SessionLocation`) is kept in memory only, for a click on its card.
 /// - A turn's length ends at the source's completion or abort record; only a turn whose process vanished
 ///   (no end record) ends when the monitor sees it gone.
 /// - An entry is handled by the user (marked, card clicked), by new input in the session (a new turn
@@ -127,8 +135,12 @@ public struct MonitorSnapshot: Codable, Equatable, Sendable {
 ///   as closed only where `RuntimeCapabilities.missingMeansClosed` says so.
 public final class MonitorEngine {
     public static let shortTurn: TimeInterval = 10
-    public static let reminderOffsets: [TimeInterval] = [15 * 60, 45 * 60]
-    public static let handledRetention: TimeInterval = 24 * 3600
+    /// The default follow-up reminders (`Preferences.default`); there are at most two.
+    public static let reminderOffsets: [TimeInterval] = Preferences.default.reminderOffsets
+    public static let handledRetention: TimeInterval = Preferences.default.handledRetention
+    /// How long a handled entry stays in the ledger whatever 「近期已处理」 shows (a shorter retention or
+    /// 「清空」 only hide it): its id keeps the same turn or prompt from entering again, also after a restart.
+    public static let handledKeptForDuplicates: TimeInterval = 24 * 3600
     /// Polls a session must be missing (with its runtime read normally) before it counts as closed.
     public static let missingPollsBeforeClosed = 2
 
@@ -153,6 +165,10 @@ public final class MonitorEngine {
     private var tracked: [String: Tracked] = [:]
     private var lastUpdate: Date?
     public private(set) var snapshot = MonitorSnapshot.empty
+    public private(set) var preferences: Preferences
+    /// Where the sessions are, for jumping back: the sessions of the last poll, and the last known place of
+    /// sessions with an open entry. Never saved.
+    private var locations: [String: SessionLocation] = [:]
     private var lastRunning: [RunningItem] = []
     private var lastSubagents: [String: Int] = [:]
     private var lastRuntimes: [RuntimeStatus] = []
@@ -166,6 +182,7 @@ public final class MonitorEngine {
         self.store = store
         self.notify = notify
         self.ledger = AttentionLedger(store: store)
+        self.preferences = store?.loadPreferences() ?? .default
         // Entries still open from before a restart: follow their sessions again, so new input, the session
         // closing or the session being gone handles them as usual.
         for entry in ledger.open {
@@ -186,6 +203,7 @@ public final class MonitorEngine {
 
     public func update(results: [ProbeResult], now: Date) {
         var seen = Set<String>()
+        var located: [String: SessionLocation] = [:]
         var running: [RunningItem] = []
         var subagents: [String: Int] = [:]
         // Two polls less than 10 s apart cannot hide a turn of 10 s or more between them. After a longer
@@ -213,6 +231,7 @@ public final class MonitorEngine {
                     continue
                 }
                 seen.insert(key)
+                located[key] = SessionLocation(runtime: session.runtime, sessionID: session.sessionID, cwd: session.cwd, pid: session.pid)
                 let level = SupportLevel.of(runtime: session.runtime, entry: session.entry)
                 let previous = tracked[key]
                 let prompt = level == .full ? track(session, key: key, previous: previous, longGap: longGap, now: now) : nil
@@ -247,6 +266,10 @@ public final class MonitorEngine {
             }
         }
 
+        for entry in ledger.open where located[entry.sessionKey] == nil {
+            located[entry.sessionKey] = locations[entry.sessionKey]
+        }
+        locations = located
         for index in running.indices {
             running[index].subagents = subagents[running[index].id] ?? 0
         }
@@ -346,35 +369,75 @@ public final class MonitorEngine {
     }
 
     /// `mark` identifies what the entry is about: the turn for a completed or aborted turn, the prompt for a
-    /// waiting one. An entry with the same identity is never created twice (handled ones are kept a day, and a
-    /// waiting session remembers its prompt in `Tracked.prompt` for as long as it is shown).
+    /// waiting one. An entry with the same identity is never created twice (handled ones stay in the ledger
+    /// `handledKeptForDuplicates`, even when hidden, and a waiting session remembers its prompt in
+    /// `Tracked.prompt` for as long as it is shown).
     private func enter(_ session: SessionObservation, key: String, reason: AttentionReason, mark: Date, eventAt: Date, now: Date) {
         let entry = AttentionEntry(
             id: stableKey("entry", key, isoString(mark), reason.rawValue), sessionKey: key, cwdKey: session.cwd.map(directoryKey),
             runtime: session.runtime, entry: session.entry, project: projectName(cwd: session.cwd), reason: reason,
-            turnStartedAt: session.turnStartedAt, statusAt: session.statusUpdatedAt, enteredAt: now, lastNotifiedAt: now,
-            eventAt: eventAt
+            turnStartedAt: session.turnStartedAt, statusAt: session.statusUpdatedAt, enteredAt: now,
+            lastNotifiedAt: preferences.isMuted(at: now) ? nil : now, eventAt: eventAt
         )
         guard !ledger.contains(id: entry.id) else { return }
         ledger.add(entry)
+        guard !preferences.isMuted(at: now) else { return }
         send(NotificationRequest(kind: .first, reminder: 0, entryID: entry.id, runtime: entry.runtime, reason: reason,
-                                 project: entry.project, enteredAt: entry.enteredAt, at: now))
+                                 project: entry.project, enteredAt: entry.enteredAt, at: now, sound: preferences.sound))
     }
 
     /// Sends due reminders, drops old handled entries and refreshes the snapshot.
     public func tick(now: Date = Date()) {
+        let offsets = preferences.reminderOffsets
+        let muted = preferences.isMuted(at: now)
         for entry in ledger.open {
-            let due = Self.reminderOffsets.filter { now >= entry.enteredAt.addingTimeInterval($0) }.count
+            let due = offsets.filter { now >= entry.enteredAt.addingTimeInterval($0) }.count
             guard due > entry.remindersSent else { continue }
+            // Muted: the reminder is passed over, so it does not arrive late when the mute ends.
             ledger.update(id: entry.id) {
                 $0.remindersSent = due
-                $0.lastNotifiedAt = now
+                if !muted { $0.lastNotifiedAt = now }
             }
+            guard !muted else { continue }
             send(NotificationRequest(kind: .reminder, reminder: due, entryID: entry.id, runtime: entry.runtime,
-                                     reason: entry.reason, project: entry.project, enteredAt: entry.enteredAt, at: now))
+                                     reason: entry.reason, project: entry.project, enteredAt: entry.enteredAt, at: now,
+                                     sound: preferences.sound))
         }
-        ledger.prune(handledBefore: now.addingTimeInterval(-Self.handledRetention))
+        ledger.prune(handledBefore: now.addingTimeInterval(-max(preferences.handledRetention, Self.handledKeptForDuplicates)))
         rebuildSnapshot(now: now)
+    }
+
+    /// New settings: saved, and applied at once (a shorter retention hides older handled entries now). A new
+    /// reminder interval counts from each entry's start, but reminders it puts in the past are passed over,
+    /// not sent all at once.
+    public func setPreferences(_ preferences: Preferences, now: Date = Date()) {
+        guard preferences != self.preferences else { return }
+        let offsetsChanged = preferences.reminderOffsets != self.preferences.reminderOffsets
+        self.preferences = preferences
+        store?.savePreferences(preferences)
+        if offsetsChanged {
+            for entry in ledger.open {
+                let passed = preferences.reminderOffsets.filter { now >= entry.enteredAt.addingTimeInterval($0) }.count
+                if passed > entry.remindersSent { ledger.update(id: entry.id) { $0.remindersSent = passed } }
+            }
+        }
+        tick(now: now)
+    }
+
+    /// 「清空」 in 「近期已处理」: hides every handled entry. Open entries stay.
+    public func clearHandled(now: Date = Date()) {
+        ledger.clearHandled(at: now)
+        rebuildSnapshot(now: now)
+    }
+
+    /// A click on a 「等你处理」 card: handles the entry (`openedCard`) and returns where its session is, for
+    /// `JumpBack`. The location is nil when the monitor no longer knows it (the session ended while the app
+    /// was not running). nil when there is no such entry.
+    public func openCard(id: String, now: Date = Date()) -> (location: SessionLocation?, project: String)? {
+        guard let entry = ledger.entries.first(where: { $0.id == id }) else { return nil }
+        ledger.handle(id: id, by: .openedCard, at: now)
+        rebuildSnapshot(now: now)
+        return (locations[entry.sessionKey], entry.project)
     }
 
     /// The user handled an entry (「标记已处理」 or a click on the card).
@@ -401,7 +464,8 @@ public final class MonitorEngine {
             takenAt: now,
             attention: ledger.open.sorted { ($0.enteredAt, $0.id) < ($1.enteredAt, $1.id) },
             running: lastRunning.filter { !openKeys.contains($0.id) },
-            handled: ledger.entries.filter { !$0.isOpen }.sorted { ($0.handledAt ?? now) > ($1.handledAt ?? now) },
+            handled: ledger.shownHandled(now: now, retention: preferences.handledRetention)
+                .sorted { ($0.handledAt ?? now) > ($1.handledAt ?? now) },
             runtimes: lastRuntimes,
             subagents: lastSubagents
         )

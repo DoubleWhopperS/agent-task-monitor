@@ -125,7 +125,8 @@ public final class ClaudeRegistryProbe: SessionProbe {
             parentSessionID: nil,
             isSubagent: false,
             // Back to idle is recorded with its time; a busy entry whose process is gone has no end record.
-            turnEndedAt: state == .completed ? statusAt : nil
+            turnEndedAt: state == .completed ? statusAt : nil,
+            pid: pid
         )
     }
 

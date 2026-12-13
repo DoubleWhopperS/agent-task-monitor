@@ -59,13 +59,17 @@ public struct AttentionEntry: Codable, Equatable, Identifiable, Sendable {
     public var lastNotifiedAt: Date?
     public var handledAt: Date?
     public var handledBy: HandledReason?
+    /// Task title and latest step, for a data source that records them as metadata. None of the current
+    /// sources does (conversation text is never read), so live entries have neither; demo data does.
+    public var title: String?
+    public var summary: String?
 
     public var isOpen: Bool { handledAt == nil }
 
     public init(id: String, sessionKey: String, cwdKey: String?, runtime: Runtime, entry: Entry, project: String,
                 reason: AttentionReason, turnStartedAt: Date?, statusAt: Date?, enteredAt: Date,
                 remindersSent: Int = 0, lastNotifiedAt: Date? = nil, handledAt: Date? = nil, handledBy: HandledReason? = nil,
-                eventAt: Date? = nil) {
+                eventAt: Date? = nil, title: String? = nil, summary: String? = nil) {
         self.id = id
         self.sessionKey = sessionKey
         self.cwdKey = cwdKey
@@ -81,18 +85,38 @@ public struct AttentionEntry: Codable, Equatable, Identifiable, Sendable {
         self.lastNotifiedAt = lastNotifiedAt
         self.handledAt = handledAt
         self.handledBy = handledBy
+        self.title = title
+        self.summary = summary
     }
 }
 
 /// The 「等你处理」 ledger: every entry with its handled state, saved after every change.
 public final class AttentionLedger {
     public private(set) var entries: [AttentionEntry]
+    /// The last 「清空」 of 「近期已处理」. Cleared entries are hidden, not dropped: their ids keep the same
+    /// turn or prompt from entering twice until `prune` removes them.
+    public private(set) var clearedAt: Date?
     private let store: StateStore?
 
     /// Loads the saved ledger from `store` (an empty ledger without one).
     public init(store: StateStore?) {
         self.store = store
         self.entries = store?.loadLedger() ?? []
+        self.clearedAt = store?.loadLedgerClearedAt()
+    }
+
+    /// Hides every entry handled so far from 「近期已处理」.
+    public func clearHandled(at time: Date) {
+        clearedAt = time
+        save()
+    }
+
+    /// Handled entries 「近期已处理」 shows: handled within `retention` before `now` and after the last 「清空」.
+    public func shownHandled(now: Date, retention: TimeInterval) -> [AttentionEntry] {
+        entries.filter { entry in
+            guard let handled = entry.handledAt else { return false }
+            return handled >= now.addingTimeInterval(-retention) && clearedAt.map { handled > $0 } ?? true
+        }
     }
 
     public var open: [AttentionEntry] { entries.filter(\.isOpen) }
@@ -144,6 +168,6 @@ public final class AttentionLedger {
     }
 
     private func save() {
-        store?.saveLedger(entries)
+        store?.saveLedger(entries, clearedAt: clearedAt)
     }
 }

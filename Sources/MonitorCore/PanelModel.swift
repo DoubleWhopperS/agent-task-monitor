@@ -89,6 +89,9 @@ public struct AttentionCard: Equatable, Identifiable, Sendable {
     public var runtime: Runtime
     public var source: String
     public var project: String
+    /// Task title and latest step; empty when the source has none, and always in privacy mode.
+    public var title: String
+    public var summary: String
     public var reason: AttentionReason
     public var waited: TimeInterval
     /// e.g. 「已完成 · 已等 28 分钟」
@@ -102,6 +105,9 @@ public struct RunningCard: Equatable, Identifiable, Sendable {
     public var runtime: Runtime
     public var source: String
     public var project: String
+    /// Task title and latest step; empty when the source has none, and always in privacy mode.
+    public var title: String
+    public var summary: String
     public var running: TimeInterval
     /// e.g. 「已运行 6 分钟」
     public var runningText: String
@@ -128,18 +134,23 @@ public struct PanelModel: Equatable, Sendable {
     public static let handledCollapsedByDefault = true
 
     public var filter: RuntimeFilter
+    /// Privacy mode (for screen sharing): cards keep runtime, project, status and times only.
+    public var privacy: Bool
     public var attention: [AttentionCard]
     public var running: [RunningCard]
     public var handled: [HandledCard]
 
-    public init(snapshot: MonitorSnapshot, filter: RuntimeFilter = .all, now: Date) {
+    public init(snapshot: MonitorSnapshot, filter: RuntimeFilter = .all, now: Date, privacy: Bool = false) {
         self.filter = filter
+        self.privacy = privacy
+        let text = { (value: String?) in privacy ? "" : value ?? "" }
         // Longest wait first.
         attention = snapshot.attention.filter { filter.includes($0.runtime) }
             .map { entry in
                 let waited = max(0, now.timeIntervalSince(entry.enteredAt))
                 return AttentionCard(id: entry.id, runtime: entry.runtime, source: Self.source(entry.runtime, entry.entry),
-                                     project: entry.project, reason: entry.reason, waited: waited,
+                                     project: entry.project, title: text(entry.title), summary: text(entry.summary),
+                                     reason: entry.reason, waited: waited,
                                      statusText: "\(entry.reason.label) · 已等 \(Self.duration(waited))",
                                      subagentText: Self.subagentText(snapshot.subagents[entry.sessionKey] ?? 0))
             }
@@ -154,7 +165,7 @@ public struct PanelModel: Equatable, Sendable {
                 if item.state == .waiting { badges.append("等待确认") }
                 let lastActive = item.lastActiveAt.map { "最近活跃 \(Self.ago(now.timeIntervalSince($0)))" } ?? "最近活跃时间未知"
                 return RunningCard(id: item.id, runtime: item.runtime, source: Self.source(item.runtime, item.entry),
-                                   project: item.project, running: elapsed, runningText: "已运行 \(Self.duration(elapsed))",
+                                   project: item.project, title: text(item.title), summary: text(item.summary), running: elapsed, runningText: "已运行 \(Self.duration(elapsed))",
                                    lastActiveText: lastActive, badges: badges,
                                    subagentText: Self.subagentText(item.subagents))
             }
@@ -201,25 +212,29 @@ public struct PanelModel: Equatable, Sendable {
     }
 }
 
-/// Synthetic data for `--demo` and `--render-demo`: invented project names, no real session.
+/// Synthetic data for `--demo` and `--render-demo`: invented project names and task titles, no real session.
+/// Live data has no task titles (see `AttentionEntry.title`); the demo shows what privacy mode hides.
 public enum DemoData {
     public static let now = Date(timeIntervalSince1970: 1_767_225_600) // 2026-01-01T00:00:00Z
+    /// The invented task titles of the demo cards (privacy mode hides them).
+    public static let titles = ["给笔记加离线同步", "批量补全图片标签", "修复月度账单取整", "重建搜索索引", "更新安装文档"]
 
     public static func snapshot() -> MonitorSnapshot {
         func entry(_ n: Int, _ runtime: Runtime, _ project: String, _ reason: AttentionReason, waited minutes: Double,
-                   handled: HandledReason? = nil, handledAgo: Double = 0) -> AttentionEntry {
+                   handled: HandledReason? = nil, handledAgo: Double = 0, title: String? = nil, summary: String? = nil) -> AttentionEntry {
             let entered = now.addingTimeInterval(-minutes * 60)
             return AttentionEntry(id: "demo-entry-\(n)", sessionKey: "demo-session-\(n)", cwdKey: nil, runtime: runtime, entry: .cli,
                                   project: project, reason: reason, turnStartedAt: entered.addingTimeInterval(-300),
                                   statusAt: entered, enteredAt: entered,
-                                  handledAt: handled == nil ? nil : now.addingTimeInterval(-handledAgo * 60), handledBy: handled)
+                                  handledAt: handled == nil ? nil : now.addingTimeInterval(-handledAgo * 60), handledBy: handled,
+                                  title: title, summary: summary)
         }
         func item(_ n: Int, _ runtime: Runtime, _ entry: Entry, _ project: String, minutes: Double, active: Double,
-                  subagents: Int = 0, waiting: Bool = false) -> RunningItem {
+                  subagents: Int = 0, waiting: Bool = false, title: String? = nil, summary: String? = nil) -> RunningItem {
             RunningItem(id: "demo-running-\(n)", cwdKey: nil, runtime: runtime, entry: entry,
                         level: SupportLevel.of(runtime: runtime, entry: entry), project: project,
                         state: waiting ? .waiting : .running, since: now.addingTimeInterval(-minutes * 60),
-                        lastActiveAt: now.addingTimeInterval(-active * 60), subagents: subagents)
+                        lastActiveAt: now.addingTimeInterval(-active * 60), subagents: subagents, title: title, summary: summary)
         }
         let results: [ProbeResult] = [
             ProbeResult(runtime: .claudeCode, source: "claude-code/registry", status: .ok, sessions: []),
@@ -233,13 +248,18 @@ public enum DemoData {
         return MonitorSnapshot(
             takenAt: now,
             attention: [
-                entry(1, .claudeCode, "notes-app", .completed, waited: 28),
-                entry(2, .claudeCode, "image-tagger", .waiting, waited: 12),
-                entry(3, .codex, "billing-api", .aborted, waited: 3),
+                entry(1, .claudeCode, "notes-app", .completed, waited: 28,
+                      title: DemoData.titles[0], summary: "已改 6 个文件，测试全部通过"),
+                entry(2, .claudeCode, "image-tagger", .waiting, waited: 12,
+                      title: DemoData.titles[1], summary: "请求运行 make test"),
+                entry(3, .codex, "billing-api", .aborted, waited: 3,
+                      title: DemoData.titles[2], summary: "进程在运行中退出"),
             ],
             running: [
-                item(4, .codex, .cli, "search-index", minutes: 42, active: 0.5, subagents: 2),
-                item(5, .claudeCode, .cli, "docs-site", minutes: 6, active: 1),
+                item(4, .codex, .cli, "search-index", minutes: 42, active: 0.5, subagents: 2,
+                     title: DemoData.titles[3], summary: "正在重建第 3 个分片"),
+                item(5, .claudeCode, .cli, "docs-site", minutes: 6, active: 1,
+                     title: DemoData.titles[4], summary: "正在检查链接"),
                 item(6, .claudeCode, .hosted, "release-bot", minutes: 3, active: 0.2),
                 item(7, .antigravity, .gui, "landing-page", minutes: 17, active: 4),
             ],

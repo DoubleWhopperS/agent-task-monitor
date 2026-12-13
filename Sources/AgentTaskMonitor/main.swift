@@ -8,8 +8,10 @@ import MonitorCore
 let usage = """
 usage:
   AgentTaskMonitor [--state-dir DIR] [root options]   run in the menu bar
-  AgentTaskMonitor --demo                             run with synthetic data (no reads, no state, no notifications)
-  AgentTaskMonitor --render-demo DIR                  write the demo panel, status page and menu bar icons as PNG to DIR
+  AgentTaskMonitor --demo [--privacy]                 run with synthetic data (no reads, no state, no notifications)
+  AgentTaskMonitor --render-demo DIR                  write the demo panel, status page, settings page and menu bar
+                                                      icons as PNG to DIR
+  AgentTaskMonitor --render-demo DIR --privacy        write the demo panel in privacy mode as panel-privacy.png
 
 root options (default: the runtime's standard location under the home directory):
   --claude-root DIR  --codex-root DIR  --antigravity-cli-root DIR  --antigravity-ide-root DIR
@@ -18,6 +20,7 @@ root options (default: the runtime's standard location under the home directory)
 struct LaunchOptions {
     enum Mode { case live, demo, render(URL) }
     var mode = Mode.live
+    var privacy = false
     var stateDir: URL?
     var roots: [String: URL] = [:]
 
@@ -27,6 +30,8 @@ struct LaunchOptions {
             switch argument {
             case "--demo":
                 mode = .demo
+            case "--privacy":
+                privacy = true
             case "--render-demo":
                 guard let value = iterator.next() else { return nil }
                 mode = .render(URL(fileURLWithPath: value))
@@ -42,6 +47,7 @@ struct LaunchOptions {
                 return nil
             }
         }
+        if privacy, case .live = mode { return nil } // the live app takes privacy mode from its settings
     }
 
     var probes: ProbeSet {
@@ -58,7 +64,7 @@ guard let options = LaunchOptions(Array(CommandLine.arguments.dropFirst())) else
 }
 
 if case .render(let directory) = options.mode {
-    exit(DemoRenderer.render(to: directory))
+    exit(DemoRenderer.render(to: directory, privacy: options.privacy))
 }
 
 let application = NSApplication.shared

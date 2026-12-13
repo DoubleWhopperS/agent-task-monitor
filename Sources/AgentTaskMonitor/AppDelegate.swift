@@ -20,13 +20,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let model: AppModel
         switch options.mode {
         case .demo, .render:
-            model = AppModel(demo: DemoData.snapshot(), now: DemoData.now)
+            var preferences = Preferences.default
+            preferences.privacyMode = options.privacy
+            model = AppModel(demo: DemoData.snapshot(), now: DemoData.now, preferences: preferences)
         case .live:
             let notifier = notifier
             let runner = EngineRunner(probes: options.probes, store: StateStore(directory: options.stateDir ?? StateStore.defaultDirectory),
                                       notify: { notifier.post($0) })
             self.runner = runner
-            model = AppModel(runner: runner)
+            model = AppModel(runner: runner, loginItems: SystemLoginItem())
         }
         self.model = model
         let status = StatusItemController(model: model)
@@ -56,8 +58,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 final class StatusItemController: NSObject {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = NSPopover()
+    private let model: AppModel
 
     init(model: AppModel) {
+        self.model = model
         super.init()
         popover.behavior = .transient
         popover.contentViewController = NSHostingController(rootView: PanelView(model: model))
@@ -75,6 +79,7 @@ final class StatusItemController: NSObject {
 
     func open() {
         guard let button = item.button, !popover.isShown else { return }
+        model.panelOpened()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         NSApp.activate()
     }

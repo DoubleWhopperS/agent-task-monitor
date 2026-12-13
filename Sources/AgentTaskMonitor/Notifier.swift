@@ -37,7 +37,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
             let last = request.reminder >= MonitorEngine.reminderOffsets.count ? "，之后不再提醒" : ""
             content.body = "\(source) 的任务已等 \(waited)（提醒\(last)）"
         }
-        content.sound = .default
+        content.sound = request.sound ? .default : nil
         content.categoryIdentifier = "attention"
         content.threadIdentifier = request.entryID
         content.userInfo = [Self.entryKey: request.entryID]

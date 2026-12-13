@@ -14,6 +14,7 @@ struct PanelView: View {
             switch model.page {
             case .tasks: tasks
             case .status: RuntimeStatusPage(runtimes: model.snapshot.runtimes) { model.page = .tasks }
+            case .settings: SettingsPage(model: model)
             }
         }
         .frame(width: 380, alignment: .top)
@@ -26,6 +27,8 @@ struct PanelView: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Agent 任务").font(.system(size: 14, weight: .semibold))
+                if model.preferences.privacyMode { Tag(text: "隐私模式", color: .gray) }
+                if model.isMuted { Tag(text: "已静音", color: .gray) }
                 Spacer()
                 Text("等你处理 \(panel.counts.attention) · 正在运行 \(panel.counts.running)")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -39,8 +42,13 @@ struct PanelView: View {
                 ScrollView { sections(panel).padding(14) }
             }
             Divider()
-            HStack {
+            if let notice = model.notice {
+                Text(notice).font(.system(size: 11)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 14).padding(.top, 8)
+            }
+            HStack(spacing: 14) {
                 Button("Runtime 状态") { model.page = .status }
+                Button("设置") { model.page = .settings }
                 Spacer()
                 Button("退出") { NSApp.terminate(nil) }
             }
@@ -58,18 +66,25 @@ struct PanelView: View {
                     if panel.attention.isEmpty { EmptyRow(text: "没有等你处理的任务") }
                     ForEach(panel.attention) { card in
                         AttentionCardView(card: card,
-                                          markHandled: { model.markHandled(card.id, by: .markedHandled) },
-                                          open: { model.markHandled(card.id, by: .openedCard) })
+                                          markHandled: { model.markHandled(card.id) },
+                                          open: { model.openCard(card.id) })
                     }
                 case .running:
                     SectionHeader(title: section.title, count: panel.running.count).padding(.top, 6)
                     if panel.running.isEmpty { EmptyRow(text: "没有正在运行的任务") }
                     ForEach(panel.running) { RunningCardView(card: $0) }
                 case .handled:
-                    DisclosureHeader(title: section.title, count: panel.handled.count, expanded: $model.handledExpanded)
-                        .padding(.top, 6)
+                    HStack {
+                        DisclosureHeader(title: section.title, count: panel.handled.count, expanded: $model.handledExpanded)
+                        if model.handledExpanded && !panel.handled.isEmpty {
+                            Button("清空") { model.clearHandled() }.buttonStyle(LinkStyle())
+                        }
+                    }
+                    .padding(.top, 6)
                     if model.handledExpanded {
-                        if panel.handled.isEmpty { EmptyRow(text: "最近 24 小时没有已处理的任务") }
+                        if panel.handled.isEmpty {
+                            EmptyRow(text: "最近 \(Preferences.retentionLabel(model.preferences.handledRetentionHours))没有已处理的任务")
+                        }
                         ForEach(panel.handled) { HandledRow(card: $0) }
                     }
                 }
@@ -93,6 +108,7 @@ struct AttentionCardView: View {
                 Button("标记已处理", action: markHandled).buttonStyle(SmallButtonStyle())
             }
             Text(card.project).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+            CardText(title: card.title, summary: card.summary)
             Text(card.statusText).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.reason(card.reason))
             if !card.subagentText.isEmpty {
                 Text(card.subagentText).font(.system(size: 12)).foregroundStyle(.secondary)
@@ -103,7 +119,7 @@ struct AttentionCardView: View {
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.reason(card.reason).opacity(0.45)))
         .contentShape(Rectangle())
         .onTapGesture(perform: open)
-        .help("点击卡片表示已看过，移到「近期已处理」")
+        .help("点击回到这个会话所在的终端或编辑器，并移到「近期已处理」")
     }
 }
 
@@ -118,6 +134,7 @@ struct RunningCardView: View {
                 Spacer()
             }
             Text(card.project).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+            CardText(title: card.title, summary: card.summary)
             Text(([card.runningText, card.lastActiveText] + (card.subagentText.isEmpty ? [] : [card.subagentText])).joined(separator: " · "))
                 .font(.system(size: 12)).foregroundStyle(.secondary)
         }
@@ -178,6 +195,17 @@ struct RuntimeStatusPage: View {
 }
 
 // MARK: - Small parts
+
+/// A card's task title and latest step; nothing when both are empty (live data, privacy mode).
+struct CardText: View {
+    let title: String
+    let summary: String
+
+    var body: some View {
+        if !title.isEmpty { Text(title).font(.system(size: 12)).lineLimit(1) }
+        if !summary.isEmpty { Text(summary).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1) }
+    }
+}
 
 struct SectionHeader: View {
     let title: String

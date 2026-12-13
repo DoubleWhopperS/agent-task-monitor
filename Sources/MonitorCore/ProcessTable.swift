@@ -26,6 +26,12 @@ public protocol ProcessInspecting: Sendable {
     /// Paths of regular files currently open by processes whose name satisfies `matching`,
     /// limited to paths under `directory`.
     func openFiles(under directory: String, byProcessesMatching: @Sendable (String) -> Bool) -> Set<String>
+    /// Parent process id, if the process is alive.
+    func parent(of pid: Int32) -> Int32?
+}
+
+extension ProcessInspecting {
+    public func parent(of pid: Int32) -> Int32? { nil }
 }
 
 public struct LiveProcessTable: ProcessInspecting {
@@ -49,6 +55,13 @@ public struct LiveProcessTable: ProcessInspecting {
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
         let seconds = TimeInterval(info.pbi_start_tvsec) + TimeInterval(info.pbi_start_tvusec) / 1_000_000
         return Date(timeIntervalSince1970: seconds)
+    }
+
+    public func parent(of pid: Int32) -> Int32? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return Int32(bitPattern: info.pbi_ppid)
     }
 
     public func processes(matching: @Sendable (String) -> Bool) -> [ProcessRecord] {

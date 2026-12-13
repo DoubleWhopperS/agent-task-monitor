@@ -73,12 +73,15 @@ public struct SessionObservation: Sendable, Equatable {
     /// When the data source recorded the end of the last turn (a completion or abort record); nil while a
     /// turn runs, and when it ended because the process vanished (the source recorded no end).
     public var turnEndedAt: Date?
+    /// The runtime's process for the session, when the data source records it (Claude Code's registry).
+    /// Used only to find the app that hosts the session; never printed or saved.
+    public var pid: Int32?
 
     public init(
         runtime: Runtime, entry: Entry, entryRaw: String, sessionID: String, cwd: String?,
         state: SessionState, rawStatus: String, processAlive: Bool?, startedAt: Date?,
         statusUpdatedAt: Date?, lastUserInputAt: Date?, parentSessionID: String?, isSubagent: Bool,
-        turnStartedAt: Date? = nil, turnEndedAt: Date? = nil
+        turnStartedAt: Date? = nil, turnEndedAt: Date? = nil, pid: Int32? = nil
     ) {
         self.runtime = runtime
         self.entry = entry
@@ -95,6 +98,7 @@ public struct SessionObservation: Sendable, Equatable {
         self.isSubagent = isSubagent
         self.turnStartedAt = turnStartedAt
         self.turnEndedAt = turnEndedAt
+        self.pid = pid
     }
 }
 
