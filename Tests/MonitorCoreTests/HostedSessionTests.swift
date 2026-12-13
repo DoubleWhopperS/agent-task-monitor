@@ -89,4 +89,23 @@ import Testing
         #expect(engine.snapshot.attention.count == 1)
         #expect(engine.snapshot.running.isEmpty)
     }
+
+    /// Review of cfb55e8, item 5: a parent waiting for the user still shows its running subagents.
+    @Test func parentInAttentionShowsItsRunningSubagents() {
+        var clock = TestClock()
+        let (engine, notes) = makeEngine()
+        let child = session("child", .running, subagent: true, parent: "parent")
+        engine.feed([session("parent", .waiting), child], at: clock)
+        let card = PanelModel(snapshot: engine.snapshot, now: clock.now).attention
+        #expect(card.map(\.subagentText) == ["含 1 个子会话"])
+        #expect(engine.snapshot.running.isEmpty, "the subagent has no card of its own")
+        #expect(notes.requests.count == 1, "only the parent is notified")
+        clock.advance(20)
+        var done = child
+        done.state = .completed
+        done.statusUpdatedAt = clock.now
+        engine.feed([session("parent", .waiting), done], at: clock)
+        #expect(PanelModel(snapshot: engine.snapshot, now: clock.now).attention.map(\.subagentText) == [""])
+        #expect(notes.requests.count == 1)
+    }
 }

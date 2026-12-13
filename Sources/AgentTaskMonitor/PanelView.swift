@@ -94,6 +94,9 @@ struct AttentionCardView: View {
             }
             Text(card.project).font(.system(size: 13, weight: .semibold)).lineLimit(1)
             Text(card.statusText).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.reason(card.reason))
+            if !card.subagentText.isEmpty {
+                Text(card.subagentText).font(.system(size: 12)).foregroundStyle(.secondary)
+            }
         }
         .padding(10)
         .background(Palette.card, in: RoundedRectangle(cornerRadius: 8))

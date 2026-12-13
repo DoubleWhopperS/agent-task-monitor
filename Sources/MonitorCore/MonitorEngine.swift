@@ -77,13 +77,17 @@ public struct MonitorSnapshot: Codable, Equatable, Sendable {
     public var running: [RunningItem]
     public var handled: [AttentionEntry]
     public var runtimes: [RuntimeStatus]
+    /// Active subagent sessions per parent `sessionKey`, for parents in 「等你处理」 as well as running ones.
+    public var subagents: [String: Int]
 
-    public init(takenAt: Date, attention: [AttentionEntry], running: [RunningItem], handled: [AttentionEntry], runtimes: [RuntimeStatus]) {
+    public init(takenAt: Date, attention: [AttentionEntry], running: [RunningItem], handled: [AttentionEntry], runtimes: [RuntimeStatus],
+                subagents: [String: Int] = [:]) {
         self.takenAt = takenAt
         self.attention = attention
         self.running = running
         self.handled = handled
         self.runtimes = runtimes
+        self.subagents = subagents
     }
 
     public static let empty = MonitorSnapshot(takenAt: .distantPast, attention: [], running: [], handled: [], runtimes: [])
@@ -104,8 +108,12 @@ public struct MonitorSnapshot: Codable, Equatable, Sendable {
 ///   least `shortTurn` apart (restart, sleep), since a closer pair can only hide a shorter turn.
 /// - One notification when an entry is created, reminders at `reminderOffsets` after it, at most one per
 ///   tick. Handling an entry stops its reminders.
+/// - A turn's length ends at the source's completion or abort record; only a turn whose process vanished
+///   (no end record) ends when the monitor sees it gone.
 /// - An entry is handled by the user (marked, card clicked), by new input in the session (a new turn
-///   starts, or a completed session shows a later status time), or by the session closing while idle.
+///   starts, a completed session shows a later status time, or the source records the user's input after
+///   the event), or by the session closing while idle. A session missing from a normally read source counts
+///   as closed only where `RuntimeCapabilities.missingMeansClosed` says so.
 public final class MonitorEngine {
     public static let shortTurn: TimeInterval = 10
     public static let reminderOffsets: [TimeInterval] = [15 * 60, 45 * 60]
@@ -135,6 +143,7 @@ public final class MonitorEngine {
     private var lastUpdate: Date?
     public private(set) var snapshot = MonitorSnapshot.empty
     private var lastRunning: [RunningItem] = []
+    private var lastSubagents: [String: Int] = [:]
     private var lastRuntimes: [RuntimeStatus] = []
 
     /// - Parameters:
@@ -213,11 +222,13 @@ public final class MonitorEngine {
         }
 
         for (key, entry) in tracked where !seen.contains(key) && readable.contains(entry.runtime) {
-            if entry.missing + 1 >= Self.missingPollsBeforeClosed {
+            if entry.missing + 1 < Self.missingPollsBeforeClosed {
+                tracked[key]?.missing += 1
+            } else if RuntimeCapabilities.of(entry.runtime).missingMeansClosed {
                 ledger.handleOpen(sessionKey: key, by: .sessionClosed, at: now)
                 tracked[key] = nil
-            } else {
-                tracked[key]?.missing += 1
+            } else if ledger.openEntry(sessionKey: key) == nil {
+                tracked[key] = nil // left the read without closing; an open entry keeps waiting for a handling event
             }
         }
 
@@ -225,6 +236,7 @@ public final class MonitorEngine {
             running[index].subagents = subagents[running[index].id] ?? 0
         }
         lastRunning = running.sorted { ($0.since, $0.id) < ($1.since, $1.id) }
+        lastSubagents = subagents
         lastRuntimes = Self.statuses(results)
         tick(now: now)
     }
@@ -232,6 +244,11 @@ public final class MonitorEngine {
     /// Applies one observation of a fully supported session to the ledger. Returns the prompt that has an
     /// entry when the session is waiting.
     private func track(_ session: SessionObservation, key: String, previous: Tracked?, longGap: Bool, now: Date) -> Date? {
+        // Input the data source recorded after the event: the user is back in the session, even before the next
+        // turn's start record appears (Codex writes the message first).
+        if let open = ledger.openEntry(sessionKey: key), let input = session.lastUserInputAt, input > open.eventAt ?? open.enteredAt {
+            ledger.handle(id: open.id, by: .newInput, at: now)
+        }
         let open = ledger.openEntry(sessionKey: key)
         switch session.state {
         case .running:
@@ -251,7 +268,7 @@ public final class MonitorEngine {
             if previous?.state == .waiting, previous?.prompt == mark { return mark }
             let start = session.turnStartedAt
             guard start == nil || now.timeIntervalSince(start!) >= Self.shortTurn else { return nil }
-            enter(session, key: key, reason: .waiting, mark: mark, now: now)
+            enter(session, key: key, reason: .waiting, mark: mark, eventAt: session.statusUpdatedAt ?? now, now: now)
             return mark
         case .completed, .aborted:
             let reason: AttentionReason = session.state == .completed ? .completed : .aborted
@@ -271,14 +288,15 @@ public final class MonitorEngine {
             let turnInBetween = (previous.state == .completed || previous.state == .aborted)
                 && session.statusUpdatedAt != nil && previous.statusAt != nil && session.statusUpdatedAt! > previous.statusAt!
             guard seenRunning || (turnInBetween && longGap) else { return nil }
-            // A vanished process leaves the start time as its last status time: the turn ended when it was seen.
-            let end = session.state == .aborted ? now : (session.statusUpdatedAt ?? now)
+            // The end is the source's completion or abort record. A vanished process leaves no end record (its
+            // status time is the turn's start): the turn ended when the monitor saw it gone.
+            let end = session.turnEndedAt ?? (session.state == .aborted ? now : session.statusUpdatedAt ?? now)
             if Self.passesShortTurnFilter(
                 turnStart: session.turnStartedAt, end: end,
                 firstTurnLengthReliable: RuntimeCapabilities.of(session.runtime).firstTurnLengthReliable,
                 hadEndedTurn: previous.hadEndedTurn
             ) {
-                enter(session, key: key, reason: reason, mark: session.turnStartedAt ?? session.statusUpdatedAt ?? now, now: now)
+                enter(session, key: key, reason: reason, mark: session.turnStartedAt ?? session.statusUpdatedAt ?? now, eventAt: end, now: now)
             }
             return nil
         case .ended:
@@ -306,11 +324,12 @@ public final class MonitorEngine {
     /// `mark` identifies what the entry is about: the turn for a completed or aborted turn, the prompt for a
     /// waiting one. An entry with the same identity is never created twice (handled ones are kept a day, and a
     /// waiting session remembers its prompt in `Tracked.prompt` for as long as it is shown).
-    private func enter(_ session: SessionObservation, key: String, reason: AttentionReason, mark: Date, now: Date) {
+    private func enter(_ session: SessionObservation, key: String, reason: AttentionReason, mark: Date, eventAt: Date, now: Date) {
         let entry = AttentionEntry(
             id: stableKey("entry", key, isoString(mark), reason.rawValue), sessionKey: key, cwdKey: session.cwd.map(directoryKey),
             runtime: session.runtime, entry: session.entry, project: projectName(cwd: session.cwd), reason: reason,
-            turnStartedAt: session.turnStartedAt, statusAt: session.statusUpdatedAt, enteredAt: now, lastNotifiedAt: now
+            turnStartedAt: session.turnStartedAt, statusAt: session.statusUpdatedAt, enteredAt: now, lastNotifiedAt: now,
+            eventAt: eventAt
         )
         guard !ledger.contains(id: entry.id) else { return }
         ledger.add(entry)
@@ -359,10 +378,11 @@ public final class MonitorEngine {
             attention: ledger.open.sorted { ($0.enteredAt, $0.id) < ($1.enteredAt, $1.id) },
             running: lastRunning.filter { !openKeys.contains($0.id) },
             handled: ledger.entries.filter { !$0.isOpen }.sorted { ($0.handledAt ?? now) > ($1.handledAt ?? now) },
-            runtimes: lastRuntimes
+            runtimes: lastRuntimes,
+            subagents: lastSubagents
         )
         let changed = next.attention != snapshot.attention || next.running != snapshot.running
-            || next.handled != snapshot.handled || next.runtimes != snapshot.runtimes
+            || next.handled != snapshot.handled || next.runtimes != snapshot.runtimes || next.subagents != snapshot.subagents
         snapshot = next
         if changed { store?.saveSnapshot(next) }
     }

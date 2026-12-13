@@ -7,9 +7,16 @@ import Testing
 @Suite struct AdapterIsolationTests {
     let claudeProcesses = StubProcesses(alive: [1001, 1002, 1003, 1004, 1007])
 
+    /// The fixture registry without its corrupt file, so the baseline reads every runtime normally.
+    private func cleanClaudeRoot() throws -> URL {
+        let root = try Fixtures.copy("claude/sessions")
+        try FileManager.default.removeItem(at: root.appendingPathComponent("1008.json"))
+        return root
+    }
+
     private func probes(claude: URL? = nil, antigravity: URL? = nil) throws -> ProbeSet {
         ProbeSet(probes: [
-            ClaudeRegistryProbe(root: claude ?? Fixtures.root.appendingPathComponent("claude/sessions"), processes: claudeProcesses),
+            ClaudeRegistryProbe(root: try claude ?? cleanClaudeRoot(), processes: claudeProcesses),
             CodexRolloutProbe(root: Fixtures.root.appendingPathComponent("codex/sessions"), maxAge: .infinity, processes: StubProcesses()),
             AntigravityProbe(roots: [.init(url: try antigravity ?? Fixtures.antigravityRoot("cli"), entry: .cli, name: "antigravity/cli")],
                              processes: StubProcesses()),
@@ -92,5 +99,50 @@ import Testing
         #expect(all[.antigravity]?.waiting == .unverified)
         #expect(all.values.allSatisfy { $0.waiting.label.contains("等待确认") })
         #expect(all[.antigravity]?.note.contains("不进入「等你处理」") == true)
+    }
+
+    // MARK: - Partly corrupt registry (review of cfb55e8, item 4)
+
+    /// Two Claude CLI sessions waiting for the user, both in 「等你处理」.
+    private func twoWaitingClaudeSessions() throws -> (SyntheticClaude, SharedClock, MonitorEngine) {
+        let claude = try SyntheticClaude()
+        try claude.write(pid: 5001, status: "waiting", at: 30)
+        try claude.write(pid: 5002, status: "waiting", at: 40)
+        let clock = SharedClock(syntheticBase.addingTimeInterval(60))
+        let (engine, _) = makeEngine([claude.probe(alive: [5001, 5002])])
+        engine.poll(now: clock.now)
+        #expect(engine.snapshot.attention.count == 2)
+        return (claude, clock, engine)
+    }
+
+    @Test func oneCorruptRegistryFileIsReadLimitedAndKeepsItsEntry() throws {
+        let (claude, clock, engine) = try twoWaitingClaudeSessions()
+        try claude.corrupt(pid: 5002)
+        for _ in 0..<3 {
+            clock.advance(2)
+            engine.poll(now: clock.now)
+        }
+        let status = engine.snapshot.runtimes.first { $0.runtime == .claudeCode }
+        #expect(status?.readLimited == true)
+        #expect(status?.sessions == 1, "the readable session is still read")
+        #expect(engine.snapshot.attention.count == 2)
+        #expect(engine.snapshot.handled.isEmpty)
+        try claude.write(pid: 5002, status: "waiting", at: 40) // readable again, same prompt
+        clock.advance(2)
+        engine.poll(now: clock.now)
+        #expect(engine.snapshot.runtimes.first { $0.runtime == .claudeCode }?.readLimited == false)
+        #expect(engine.snapshot.attention.count == 2)
+    }
+
+    @Test func removedRegistryFileStillClosesItsSession() throws {
+        let (claude, clock, engine) = try twoWaitingClaudeSessions()
+        try claude.remove(pid: 5002) // the process exited and took its file with it
+        for _ in 0..<2 {
+            clock.advance(2)
+            engine.poll(now: clock.now)
+        }
+        #expect(engine.snapshot.runtimes.first { $0.runtime == .claudeCode }?.readLimited == false)
+        #expect(engine.snapshot.attention.count == 1)
+        #expect(engine.snapshot.handled.first?.handledBy == .sessionClosed)
     }
 }

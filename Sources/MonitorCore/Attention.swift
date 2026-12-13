@@ -50,6 +50,9 @@ public struct AttentionEntry: Codable, Equatable, Identifiable, Sendable {
     public var turnStartedAt: Date?
     /// Data-source status time when the entry was created (a later one means a new turn).
     public var statusAt: Date?
+    /// When the event that needs the user happened: the end record of the turn, the prompt's status time,
+    /// or the poll that saw the process gone. Input the data source records after it handles the entry.
+    public var eventAt: Date?
     public var enteredAt: Date
     /// Follow-up reminders sent so far (0, 1 or 2).
     public var remindersSent: Int
@@ -61,7 +64,8 @@ public struct AttentionEntry: Codable, Equatable, Identifiable, Sendable {
 
     public init(id: String, sessionKey: String, cwdKey: String?, runtime: Runtime, entry: Entry, project: String,
                 reason: AttentionReason, turnStartedAt: Date?, statusAt: Date?, enteredAt: Date,
-                remindersSent: Int = 0, lastNotifiedAt: Date? = nil, handledAt: Date? = nil, handledBy: HandledReason? = nil) {
+                remindersSent: Int = 0, lastNotifiedAt: Date? = nil, handledAt: Date? = nil, handledBy: HandledReason? = nil,
+                eventAt: Date? = nil) {
         self.id = id
         self.sessionKey = sessionKey
         self.cwdKey = cwdKey
@@ -71,6 +75,7 @@ public struct AttentionEntry: Codable, Equatable, Identifiable, Sendable {
         self.reason = reason
         self.turnStartedAt = turnStartedAt
         self.statusAt = statusAt
+        self.eventAt = eventAt
         self.enteredAt = enteredAt
         self.remindersSent = remindersSent
         self.lastNotifiedAt = lastNotifiedAt

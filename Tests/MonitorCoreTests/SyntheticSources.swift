@@ -1,0 +1,98 @@
+import Foundation
+@testable import MonitorCore
+
+/// A clock shared by a probe and the engine, moved by hand.
+final class SharedClock: @unchecked Sendable {
+    var now: Date
+    init(_ now: Date) { self.now = now }
+    func advance(_ seconds: TimeInterval) { now = now.addingTimeInterval(seconds) }
+}
+
+/// A process table whose processes can come and go between polls.
+final class SwitchableProcesses: ProcessInspecting, @unchecked Sendable {
+    var records: [ProcessRecord]
+    init(_ records: [ProcessRecord]) { self.records = records }
+    func isAlive(pid: Int32) -> Bool { records.contains { $0.pid == pid } }
+    func startTime(pid: Int32) -> Date? { records.first { $0.pid == pid }?.startedAt }
+    func processes(matching: @Sendable (String) -> Bool) -> [ProcessRecord] { records.filter { matching($0.name) } }
+    func openFiles(under directory: String, byProcessesMatching: @Sendable (String) -> Bool) -> Set<String> { [] }
+}
+
+/// 2026-01-15T10:00:00Z, the day of the synthetic data.
+let syntheticBase = Date(timeIntervalSince1970: 1_768_471_200)
+
+/// A synthetic Codex sessions directory with one CLI rollout, written event by event, and a live `codex`
+/// process in the session's folder. Only type names and timestamps, as the probe reads them.
+struct SyntheticCodex {
+    static let cwd = "/work/synthetic-codex"
+    let root: URL
+    let file: URL
+    let processes: SwitchableProcesses
+
+    init(id: Int = 901) throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("atm-codex-\(UUID().uuidString)")
+        let day = root.appendingPathComponent("2026/01/15")
+        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+        file = day.appendingPathComponent("rollout-2026-01-15T10-00-00-\(uuid(id)).jsonl")
+        try Data().write(to: file)
+        processes = SwitchableProcesses([ProcessRecord(pid: 4242, name: "codex", cwd: Self.cwd, startedAt: syntheticBase.addingTimeInterval(-60))])
+        try write("session_meta", at: 0,
+                  payload: "{\"id\":\"\(uuid(id))\",\"timestamp\":\"\(Self.stamp(0))\",\"cwd\":\"\(Self.cwd)\",\"originator\":\"codex_cli_rs\",\"source\":\"cli\"}")
+    }
+
+    /// Appends an `event_msg` of `type` at `seconds` after `syntheticBase`.
+    func event(_ type: String, at seconds: TimeInterval) throws {
+        try write("event_msg", at: seconds, payload: "{\"type\":\"\(type)\"}")
+    }
+
+    func setModified(_ date: Date) throws {
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+    }
+
+    func probe(_ clock: SharedClock) -> CodexRolloutProbe {
+        CodexRolloutProbe(root: root, processes: processes, now: { clock.now })
+    }
+
+    private func write(_ type: String, at seconds: TimeInterval, payload: String) throws {
+        let line = "{\"timestamp\":\"\(Self.stamp(seconds))\",\"type\":\"\(type)\",\"payload\":\(payload)}\n"
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(line.utf8))
+    }
+
+    static func stamp(_ seconds: TimeInterval) -> String { isoString(syntheticBase.addingTimeInterval(seconds)) }
+}
+
+/// A synthetic Claude Code session registry: one `<pid>.json` per CLI session.
+struct SyntheticClaude {
+    let root: URL
+
+    init() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("atm-claude-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    func write(pid: Int32, status: String, at seconds: TimeInterval) throws {
+        let started = Int(syntheticBase.timeIntervalSince1970 * 1000)
+        let changed = Int(syntheticBase.addingTimeInterval(seconds).timeIntervalSince1970 * 1000)
+        let json = "{\"pid\":\(pid),\"sessionId\":\"\(uuid(Int(pid)))\",\"cwd\":\"/work/synthetic-claude-\(pid)\",\"startedAt\":\(started),"
+            + "\"kind\":\"interactive\",\"entrypoint\":\"cli\",\"status\":\"\(status)\",\"statusUpdatedAt\":\(changed),\"updatedAt\":\(changed)}"
+        try Data(json.utf8).write(to: file(pid))
+    }
+
+    func corrupt(pid: Int32) throws { try Data("{\"pid\":".utf8).write(to: file(pid)) }
+    func remove(pid: Int32) throws { try FileManager.default.removeItem(at: file(pid)) }
+    func file(_ pid: Int32) -> URL { root.appendingPathComponent("\(pid).json") }
+
+    func probe(alive: Set<Int32>) -> ClaudeRegistryProbe {
+        ClaudeRegistryProbe(root: root, processes: StubProcesses(alive: alive))
+    }
+}
+
+/// An engine reading `probes`, recording its notification requests.
+func makeEngine(_ probes: [SessionProbe]) -> (MonitorEngine, NotificationRecorder) {
+    let recorder = NotificationRecorder()
+    let engine = MonitorEngine(probes: ProbeSet(probes: probes), store: nil, notify: { recorder.record($0) })
+    return (engine, recorder)
+}

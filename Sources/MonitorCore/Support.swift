@@ -42,18 +42,25 @@ public struct RuntimeCapabilities: Sendable {
     public var firstTurnLengthReliable: Bool
     /// Shown on the status page.
     public var note: String
+    /// A session that disappears from a normally read source has closed. True for the Claude Code registry
+    /// (a file per running process, removed when it exits). False for Codex: rollouts are kept, and the probe
+    /// only reads those changed in the last 48 h, so an old session leaves the read without closing.
+    public var missingMeansClosed: Bool
 
     public static func of(_ runtime: Runtime) -> RuntimeCapabilities {
         switch runtime {
         case .claudeCode:
             return RuntimeCapabilities(waiting: .yes, firstTurnLengthReliable: true,
-                                       note: "终端（CLI）会话完整支持；桌面端未验证，按仅基础监测显示；按 Esc 中止的一轮显示为已完成")
+                                       note: "终端（CLI）会话完整支持；桌面端未验证，按仅基础监测显示；按 Esc 中止的一轮显示为已完成",
+                                       missingMeansClosed: true)
         case .codex:
             return RuntimeCapabilities(waiting: .no, firstTurnLengthReliable: true,
-                                       note: "终端（CLI）会话完整支持；桌面端未验证，按仅基础监测显示")
+                                       note: "终端（CLI）会话完整支持；桌面端未验证，按仅基础监测显示",
+                                       missingMeansClosed: false)
         case .antigravity:
             return RuntimeCapabilities(waiting: .unverified, firstTurnLengthReliable: false,
-                                       note: "仅基础监测：只在「正在运行」里显示，不进入「等你处理」，不发提醒")
+                                       note: "仅基础监测：只在「正在运行」里显示，不进入「等你处理」，不发提醒",
+                                       missingMeansClosed: false)
         }
     }
 }

@@ -361,4 +361,96 @@ import Testing
         }
         #expect(engine.snapshot.attention.count == 1)
     }
+
+    // MARK: - Synthetic Codex rollouts read by the real probe (review of cfb55e8, items 1–3)
+
+    /// Starts a Codex turn at t=0 and polls at t=1, where it is running.
+    private func codexTurnRunning() throws -> (SyntheticCodex, SharedClock, MonitorEngine, NotificationRecorder) {
+        let codex = try SyntheticCodex()
+        let clock = SharedClock(syntheticBase)
+        let (engine, notes) = makeEngine([codex.probe(clock)])
+        try codex.event("user_message", at: 0)
+        try codex.event("task_started", at: 0)
+        clock.advance(1)
+        engine.poll(now: clock.now)
+        #expect(engine.snapshot.running.count == 1)
+        return (codex, clock, engine, notes)
+    }
+
+    @Test func abortRecordedFourSecondsInIsTooShortEvenWhenSeenLate() throws {
+        let (codex, clock, engine, notes) = try codexTurnRunning()
+        try codex.event("turn_aborted", at: 4)
+        clock.advance(29) // t=30
+        engine.poll(now: clock.now)
+        #expect(engine.ledger.entries.isEmpty)
+        #expect(notes.requests.isEmpty)
+    }
+
+    @Test func abortRecordedAfterTenSecondsEnters() throws {
+        let (codex, clock, engine, notes) = try codexTurnRunning()
+        try codex.event("turn_aborted", at: 15)
+        clock.advance(29)
+        engine.poll(now: clock.now)
+        #expect(engine.snapshot.attention.map(\.reason) == [.aborted])
+        #expect(notes.firsts == 1)
+    }
+
+    /// Runs a 20 s Codex turn and polls it complete at t=22.
+    private func codexTurnCompleted() throws -> (SyntheticCodex, SharedClock, MonitorEngine, NotificationRecorder) {
+        let (codex, clock, engine, notes) = try codexTurnRunning()
+        try codex.event("task_complete", at: 20)
+        clock.advance(21) // t=22
+        engine.poll(now: clock.now)
+        #expect(engine.snapshot.attention.map(\.reason) == [.completed])
+        return (codex, clock, engine, notes)
+    }
+
+    @Test func inputRecordedBeforeTheNextTurnStartsHandlesTheEntry() throws {
+        let (codex, clock, engine, notes) = try codexTurnCompleted()
+        try codex.event("user_message", at: 30) // the next task_started is late
+        clock.advance(10) // t=32
+        engine.poll(now: clock.now)
+        #expect(engine.snapshot.attention.isEmpty)
+        #expect(engine.snapshot.handled.first?.handledBy == .newInput)
+        clock.advance(10) // t=42, 12 s after the input
+        engine.poll(now: clock.now)
+        #expect(engine.snapshot.attention.isEmpty)
+        clock.advance(3600)
+        engine.poll(now: clock.now)
+        #expect(notes.firsts == 1 && notes.reminders == 0)
+    }
+
+    @Test func completionWhoseInputAlreadyFollowedDoesNotEnter() throws {
+        let (codex, clock, engine, notes) = try codexTurnRunning()
+        try codex.event("task_complete", at: 20)
+        try codex.event("user_message", at: 21)
+        clock.advance(21) // t=22: done, and the user already typed again
+        engine.poll(now: clock.now) // the probe starts the next turn at the input, so the 10 s filter drops this one
+        #expect(engine.ledger.entries.isEmpty)
+        #expect(notes.requests.isEmpty)
+    }
+
+    @Test func codexCardStaysWhenItsRolloutLeavesTheFortyEightHourWindow() throws {
+        let (codex, clock, engine, _) = try codexTurnCompleted()
+        try codex.setModified(syntheticBase.addingTimeInterval(20))
+        clock.now = syntheticBase.addingTimeInterval(48 * 3600 + 60) // the codex process is still alive
+        engine.poll(now: clock.now)
+        clock.advance(2)
+        engine.poll(now: clock.now)
+        clock.advance(2)
+        engine.poll(now: clock.now)
+        #expect(engine.snapshot.runtimes.first { $0.runtime == .codex }?.sessions == 0, "the probe no longer reads it")
+        #expect(engine.snapshot.attention.count == 1)
+        #expect(engine.snapshot.handled.isEmpty)
+        #expect(MenuBarState(snapshot: engine.snapshot) == .attention(1))
+    }
+
+    @Test func codexSessionWhoseProcessExitsWhileIdleStillCloses() throws {
+        let (codex, clock, engine, _) = try codexTurnCompleted()
+        codex.processes.records = []
+        clock.advance(2)
+        engine.poll(now: clock.now)
+        #expect(engine.snapshot.attention.isEmpty)
+        #expect(engine.snapshot.handled.first?.handledBy == .sessionClosed)
+    }
 }

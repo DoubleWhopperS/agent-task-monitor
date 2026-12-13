@@ -127,7 +127,7 @@ import Testing
         let status = Dictionary(uniqueKeysWithValues: report.sources.map { ($0.source, $0.status) })
         #expect(status["antigravity/cli"] == "read-limited")
         #expect(status["antigravity/ide"] == "ok")
-        #expect(status["claude-code/registry"] == "ok")
+        #expect(status["claude-code/registry"] == "read-limited", "the fixture registry has one corrupt file")
         #expect(status["codex/rollouts"] == "ok")
         #expect(report.sessions.contains { $0.source == "antigravity/ide" }, "rows that exist only in the -wal are read through the existing -shm")
         #expect(try Self.manifest(tree) == before)

@@ -61,7 +61,14 @@ public final class ClaudeRegistryProbe: SessionProbe {
             let present = Set(sessions.map(\.sessionID))
             turns = turns.filter { present.contains($0.key) }
         }
-        let status: SourceStatus = (candidates > 0 && failures == candidates) ? .readLimited("registry format not recognised") : .ok
+        // One unreadable file is enough to say so: its session is missing from this read, so it must not
+        // look closed (the engine treats a missing session as closed only when its source read normally).
+        let status: SourceStatus
+        if failures == 0 {
+            status = .ok
+        } else {
+            status = .readLimited(failures == candidates ? "registry format not recognised" : "\(failures) of \(candidates) registry files not recognised")
+        }
         return [ProbeResult(runtime: .claudeCode, source: source, status: status, sessions: sessions)]
     }
 
@@ -92,20 +99,23 @@ public final class ClaudeRegistryProbe: SessionProbe {
         let started = record.startedAt.map { Date(timeIntervalSince1970: $0 / 1000) }
         let statusAt = record.statusUpdatedAt.map { Date(timeIntervalSince1970: $0 / 1000) }
         let raw = record.status ?? "<none>"
+        let state = classify(status: record.status, startedAt: started, statusUpdatedAt: statusAt, alive: alive)
         return SessionObservation(
             runtime: .claudeCode,
             entry: entry(for: record.entrypoint),
             entryRaw: record.entrypoint ?? "<none>",
             sessionID: sessionID,
             cwd: record.cwd,
-            state: classify(status: record.status, startedAt: started, statusUpdatedAt: statusAt, alive: alive),
+            state: state,
             rawStatus: raw,
             processAlive: alive,
             startedAt: started,
             statusUpdatedAt: statusAt,
             lastUserInputAt: nil,
             parentSessionID: nil,
-            isSubagent: false
+            isSubagent: false,
+            // Back to idle is recorded with its time; a busy entry whose process is gone has no end record.
+            turnEndedAt: state == .completed ? statusAt : nil
         )
     }
 

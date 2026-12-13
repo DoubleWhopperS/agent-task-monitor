@@ -93,6 +93,8 @@ public struct AttentionCard: Equatable, Identifiable, Sendable {
     public var waited: TimeInterval
     /// e.g. 「已完成 · 已等 28 分钟」
     public var statusText: String
+    /// e.g. 「含 1 个子会话」, empty without active subagents
+    public var subagentText: String
 }
 
 public struct RunningCard: Equatable, Identifiable, Sendable {
@@ -138,7 +140,8 @@ public struct PanelModel: Equatable, Sendable {
                 let waited = max(0, now.timeIntervalSince(entry.enteredAt))
                 return AttentionCard(id: entry.id, runtime: entry.runtime, source: Self.source(entry.runtime, entry.entry),
                                      project: entry.project, reason: entry.reason, waited: waited,
-                                     statusText: "\(entry.reason.label) · 已等 \(Self.duration(waited))")
+                                     statusText: "\(entry.reason.label) · 已等 \(Self.duration(waited))",
+                                     subagentText: Self.subagentText(snapshot.subagents[entry.sessionKey] ?? 0))
             }
             .sorted { ($0.waited, $1.id) > ($1.waited, $0.id) }
         // Longest running first.
@@ -153,7 +156,7 @@ public struct PanelModel: Equatable, Sendable {
                 return RunningCard(id: item.id, runtime: item.runtime, source: Self.source(item.runtime, item.entry),
                                    project: item.project, running: elapsed, runningText: "已运行 \(Self.duration(elapsed))",
                                    lastActiveText: lastActive, badges: badges,
-                                   subagentText: item.subagents > 0 ? "含 \(item.subagents) 个子会话" : "")
+                                   subagentText: Self.subagentText(item.subagents))
             }
             .sorted { ($0.running, $1.id) > ($1.running, $0.id) }
         handled = snapshot.handled.filter { filter.includes($0.runtime) }
@@ -170,6 +173,10 @@ public struct PanelModel: Equatable, Sendable {
     }
 
     /// Runtime and entry; a hosted session carries its own 「托管」 badge instead.
+    static func subagentText(_ count: Int) -> String {
+        count > 0 ? "含 \(count) 个子会话" : ""
+    }
+
     static func source(_ runtime: Runtime, _ entry: Entry) -> String {
         entry == .hosted ? runtime.displayName : "\(runtime.displayName) · \(entry.label)"
     }
@@ -239,7 +246,8 @@ public enum DemoData {
                 entry(8, .codex, "cli-tools", .completed, waited: 40, handled: .markedHandled, handledAgo: 9),
                 entry(9, .claudeCode, "notes-app", .completed, waited: 90, handled: .newInput, handledAgo: 35),
             ],
-            runtimes: runtimes
+            runtimes: runtimes,
+            subagents: ["demo-session-2": 1]
         )
     }
 }

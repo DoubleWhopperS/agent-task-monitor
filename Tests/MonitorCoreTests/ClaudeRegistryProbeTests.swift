@@ -37,9 +37,10 @@ import Testing
         #expect(sessions.session(uuid(105))?.entry == .hosted)
     }
 
-    @Test func skipsCorruptAndForeignFiles() {
+    /// `1008.json` is corrupt: the other sessions are still read, and the source says it is read-limited.
+    @Test func corruptFileIsReadLimitedAndForeignFilesAreSkipped() {
         let result = observe()
-        #expect(result.status == .ok)
+        #expect(result.status == .readLimited("1 of 8 registry files not recognised"))
         #expect(result.sessions.count == 7)
         #expect(result.sessions.allSatisfy { $0.sessionID != "ignored" })
     }
