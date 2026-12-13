@@ -158,6 +158,19 @@ class DriverTests(unittest.TestCase):
         self.check_end_check_failure("lock-auth", "PermissionError")
         self.assertEqual(stat.S_IMODE(os.stat(self.auth).st_mode), 0)
 
+    # -- AC4b: a line naming the project in a guarded file fails the batch ------------------------------------
+    def test_project_mark_in_a_guarded_file_fails_the_batch(self):
+        os.makedirs(os.path.join(self.home, ".claude"))
+        with open(os.path.join(self.home, ".claude", "settings.json"), "w") as handle:
+            handle.write('{\n  "hooks": {"Stop": [{"command": "open -a AgentTaskMonitor"}]}\n}\n')
+        result, batch_log = self.run_driver()
+        self.assertEqual(result.returncode, 3, "a failed safety check")
+        failure = "FAIL AC4b lines naming the project"
+        self.assertIn(failure, result.stdout)
+        self.assertIn("before 1/missing/missing, after 1/missing/missing", result.stdout)
+        self.assertIn("- " + failure, batch_log)
+        self.assertIn("abort: pass", result.stdout, "the scenario itself completed")
+
     # -- AC-S.3: an unknown screen that stays is stopped and fails its scenario with 0 bytes written --------
     def test_unknown_screen_fails_the_scenario_with_zero_bytes(self):
         result, _ = self.run_driver("unknown-screen")
