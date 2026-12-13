@@ -27,6 +27,8 @@ public final class ClaudeRegistryProbe: SessionProbe {
     /// status time when the turn was seen to finish; a later status time that was never seen busy means
     /// a whole turn happened between polls, and its start is unknown.
     private var turns: [String: (start: Date?, active: Bool, end: Date?)] = [:]
+    /// Session id last read from each registry file, to name the session of a file that cannot be read now.
+    private var knownIDs: [String: String] = [:]
 
     public init(root: URL = DefaultRoots.claudeSessions, processes: ProcessInspecting = LiveProcessTable()) {
         self.root = root
@@ -42,6 +44,8 @@ public final class ClaudeRegistryProbe: SessionProbe {
         let files = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
         var sessions: [SessionObservation] = []
         var failures = 0
+        var unreadable = Set<String>()
+        var unknownFailures = 0
         var candidates = 0
         for name in files where name.hasSuffix(".json") && Int32(name.dropLast(5)) != nil {
             candidates += 1
@@ -50,9 +54,11 @@ public final class ClaudeRegistryProbe: SessionProbe {
                   let record = try? JSONDecoder().decode(Record.self, from: data),
                   let pid = record.pid, let sessionID = record.sessionId else {
                 failures += 1
+                if let known = knownIDs[name] { unreadable.insert(known) } else { unknownFailures += 1 }
                 continue
             }
             var observation = Self.observation(from: record, pid: pid, sessionID: sessionID, alive: isSameProcessAlive(pid: pid, procStart: record.procStart))
+            knownIDs[name] = observation.sessionID
             observation.turnStartedAt = trackTurn(observation)
             sessions.append(observation)
         }
@@ -61,15 +67,19 @@ public final class ClaudeRegistryProbe: SessionProbe {
             let present = Set(sessions.map(\.sessionID))
             turns = turns.filter { present.contains($0.key) }
         }
-        // One unreadable file is enough to say so: its session is missing from this read, so it must not
-        // look closed (the engine treats a missing session as closed only when its source read normally).
+        let names = Set(files)
+        knownIDs = knownIDs.filter { names.contains($0.key) }
+        // One unreadable file is enough to say so. Its session is missing from this read and must not look
+        // closed: the source names it when an earlier read showed whose file it is, and otherwise cannot say
+        // which session it missed.
         let status: SourceStatus
         if failures == 0 {
             status = .ok
         } else {
             status = .readLimited(failures == candidates ? "registry format not recognised" : "\(failures) of \(candidates) registry files not recognised")
         }
-        return [ProbeResult(runtime: .claudeCode, source: source, status: status, sessions: sessions)]
+        return [ProbeResult(runtime: .claudeCode, source: source, status: status, sessions: sessions,
+                            unreadableSessionIDs: failures > 0 && unknownFailures == 0 ? unreadable : nil)]
     }
 
     private func trackTurn(_ observation: SessionObservation) -> Date? {

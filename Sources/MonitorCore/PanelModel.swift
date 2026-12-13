@@ -172,11 +172,12 @@ public struct PanelModel: Equatable, Sendable {
         (attention.count, running.count, handled.count)
     }
 
-    /// Runtime and entry; a hosted session carries its own 「托管」 badge instead.
+    /// 「含 N 个子会话」, empty without active subagents.
     static func subagentText(_ count: Int) -> String {
         count > 0 ? "含 \(count) 个子会话" : ""
     }
 
+    /// Runtime and entry; a hosted session carries its own 「托管」 badge instead.
     static func source(_ runtime: Runtime, _ entry: Entry) -> String {
         entry == .hosted ? runtime.displayName : "\(runtime.displayName) · \(entry.label)"
     }

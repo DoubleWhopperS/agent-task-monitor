@@ -145,4 +145,41 @@ import Testing
         #expect(engine.snapshot.attention.count == 1)
         #expect(engine.snapshot.handled.first?.handledBy == .sessionClosed)
     }
+
+    @Test func lastingCorruptFileDoesNotStopOtherSessionsFromClosing() throws {
+        let (claude, clock, engine) = try twoWaitingClaudeSessions()
+        try claude.corrupt(pid: 5002) // e.g. cut short by a crash, and left there
+        clock.advance(2)
+        engine.poll(now: clock.now)
+        try claude.remove(pid: 5001) // the other session exits
+        for _ in 0..<2 {
+            clock.advance(2)
+            engine.poll(now: clock.now)
+        }
+        #expect(engine.snapshot.runtimes.first { $0.runtime == .claudeCode }?.readLimited == true)
+        #expect(engine.snapshot.handled.map(\.handledBy) == [.sessionClosed], "5001 closed")
+        #expect(engine.snapshot.attention.count == 1, "5002 kept: its file cannot be read")
+    }
+
+    @Test func fileUnreadableSinceStartKeepsEveryEntryAfterRestart() throws {
+        let claude = try SyntheticClaude()
+        try claude.write(pid: 5001, status: "waiting", at: 30)
+        try claude.write(pid: 5002, status: "waiting", at: 40)
+        let store = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        let clock = SharedClock(syntheticBase.addingTimeInterval(60))
+        let first = MonitorEngine(probes: ProbeSet(probes: [claude.probe(alive: [5001, 5002])]), store: store)
+        first.poll(now: clock.now)
+        #expect(first.snapshot.attention.count == 2)
+        // The app restarts; one file is already unreadable, so the new probe never learns whose it is.
+        try claude.corrupt(pid: 5002)
+        try claude.remove(pid: 5001)
+        let second = MonitorEngine(probes: ProbeSet(probes: [claude.probe(alive: [5001, 5002])]), store: store)
+        for _ in 0..<3 {
+            clock.advance(2)
+            second.poll(now: clock.now)
+        }
+        #expect(second.snapshot.attention.count == 2, "it cannot tell which session it missed, so it closes none")
+        #expect(second.snapshot.handled.isEmpty)
+    }
 }

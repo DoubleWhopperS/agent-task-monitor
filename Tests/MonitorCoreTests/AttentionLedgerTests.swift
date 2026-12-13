@@ -136,4 +136,16 @@ import Testing
         engine.tick(now: clock.now)
         #expect(engine.snapshot.handled.isEmpty)
     }
+
+    @Test func snapshotSavedBeforeSubagentsStillLoads() throws {
+        let store = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        store.saveSnapshot(DemoData.snapshot())
+        var object = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: store.stateURL)) as? [String: Any])
+        object["subagents"] = nil
+        try JSONSerialization.data(withJSONObject: object).write(to: store.stateURL)
+        let loaded = try #require(store.loadSnapshot())
+        #expect(loaded.attention.count == 3)
+        #expect(loaded.subagents.isEmpty)
+    }
 }

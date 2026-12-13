@@ -105,12 +105,17 @@ public struct ProbeResult: Sendable {
     public var source: String
     public var status: SourceStatus
     public var sessions: [SessionObservation]
+    /// For a read-limited source that read everything except some sessions it can name: their ids. nil when
+    /// the source cannot say which sessions it missed.
+    public var unreadableSessionIDs: Set<String>?
 
-    public init(runtime: Runtime, source: String, status: SourceStatus, sessions: [SessionObservation]) {
+    public init(runtime: Runtime, source: String, status: SourceStatus, sessions: [SessionObservation],
+                unreadableSessionIDs: Set<String>? = nil) {
         self.runtime = runtime
         self.source = source
         self.status = status
         self.sessions = sessions
+        self.unreadableSessionIDs = unreadableSessionIDs
     }
 }
 

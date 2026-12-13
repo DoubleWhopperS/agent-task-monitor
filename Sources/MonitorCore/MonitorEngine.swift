@@ -91,6 +91,17 @@ public struct MonitorSnapshot: Codable, Equatable, Sendable {
     }
 
     public static let empty = MonitorSnapshot(takenAt: .distantPast, attention: [], running: [], handled: [], runtimes: [])
+
+    /// A snapshot saved before `subagents` existed reads with none.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        takenAt = try container.decode(Date.self, forKey: .takenAt)
+        attention = try container.decode([AttentionEntry].self, forKey: .attention)
+        running = try container.decode([RunningItem].self, forKey: .running)
+        handled = try container.decode([AttentionEntry].self, forKey: .handled)
+        runtimes = try container.decode([RuntimeStatus].self, forKey: .runtimes)
+        subagents = try container.decodeIfPresent([String: Int].self, forKey: .subagents) ?? [:]
+    }
 }
 
 /// The state machine: turns probe results into the 「等你处理」 ledger, the 「正在运行」 list, notification
@@ -181,10 +192,14 @@ public final class MonitorEngine {
         // gap (first poll, restart, the Mac asleep) a turn that started and ended in between may be long.
         let longGap = lastUpdate.map { now.timeIntervalSince($0) >= Self.shortTurn } ?? true
         lastUpdate = now
-        // A runtime whose sources were all read normally; only there does a missing session count as closed.
+        // A runtime whose sources were all read, apart from sessions a source names as unreadable; only there
+        // does a missing session count as closed, and never one of those.
         let readable = Set(Runtime.allCases.filter { runtime in
             let sources = results.filter { $0.runtime == runtime }
-            return !sources.isEmpty && sources.allSatisfy { $0.status == .ok }
+            return !sources.isEmpty && sources.allSatisfy { $0.status == .ok || $0.unreadableSessionIDs != nil }
+        })
+        let unreadable = Set(results.flatMap { result in
+            (result.unreadableSessionIDs ?? []).map { sessionKey(runtime: result.runtime, sessionID: $0) }
         })
 
         for result in results {
@@ -221,7 +236,7 @@ public final class MonitorEngine {
             }
         }
 
-        for (key, entry) in tracked where !seen.contains(key) && readable.contains(entry.runtime) {
+        for (key, entry) in tracked where !seen.contains(key) && !unreadable.contains(key) && readable.contains(entry.runtime) {
             if entry.missing + 1 < Self.missingPollsBeforeClosed {
                 tracked[key]?.missing += 1
             } else if RuntimeCapabilities.of(entry.runtime).missingMeansClosed {
