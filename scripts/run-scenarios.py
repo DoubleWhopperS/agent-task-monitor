@@ -15,7 +15,8 @@ Isolation (PLAN v2, change 2):
   folder Claude Code already trusts, so that Claude inherits the trust and shows no trust dialog. The
   driver never answers a trust dialog: it is not a test screen.
 - Before and after the batch the SHA-256 of ~/.claude/settings.json, ~/.codex/config.toml and
-  ~/.codex/hooks.json are recorded; any difference fails the batch (AC4a).
+  ~/.codex/hooks.json are recorded; any difference fails the batch (AC4a). The lines of the three files
+  that name the project are counted before and after (`grep -ci`); any line fails the batch (AC4b).
 
 This spends a little model quota: each scenario is one or two short turns.
 
@@ -23,8 +24,9 @@ usage: scripts/run-scenarios.py RUNTIME --out-dir DIR [--scenarios NAME ...] [--
                                 [--codex-model NAME] [--probe PATH] [--debug-dir DIR]
   RUNTIME    claude | codex
   scenarios  first-long (3a 3b 3c 3e) | abort (3f) | kill (3d) | permission (waiting for approval)
+             | ac9 (M2 end to end through the app's engine; not run by default)
 Exit status: 0 = every scenario measured and every safety check passed; 1 = a scenario failed or a
-measurement is missing; 3 = a safety check (4a, S.1, S.2) failed.
+measurement is missing; 3 = a safety check (4a, 4b, S.1, S.2) failed.
 """
 import argparse
 import atexit
@@ -52,8 +54,11 @@ KEEP_ENV = [
 ]
 HOME = os.path.expanduser("~")
 GUARDED_FILES = ["~/.claude/settings.json", "~/.codex/config.toml", "~/.codex/hooks.json"]
+PROJECT_MARK = re.compile(rb"agent-task-monitor|AgentTaskMonitor", re.IGNORECASE)  # AC4b's grep pattern
 WATCH_INTERVAL = 0.5
 LIMIT = 5.0  # PLAN v2: 3a, 3b, 3d, 3e, 3f must be within 5 s
+AC9_LIMIT = 10.0  # PLAN v1 AC9
+MONITOR_INTERVAL = 2.0  # the app's poll interval
 
 # Each turn asks for "ATM_<CODEWORD>" with a fresh code word; the prompt never contains the joined
 # marker, so it can only appear on the screen in the reply.
@@ -75,6 +80,15 @@ def strict_sha256(path):
     """SHA-256 of a file that must exist and be readable; raises OSError otherwise."""
     with open(path, "rb") as handle:
         return hashlib.sha256(handle.read()).hexdigest()
+
+
+def mark_lines(path):
+    """Lines naming the project, as `grep -ci` counts them; "missing" if the file does not exist."""
+    try:
+        with open(path, "rb") as handle:
+            return sum(1 for line in handle.read().splitlines() if PROJECT_MARK.search(line))
+    except FileNotFoundError:
+        return "missing"
 
 
 def iso_to_epoch(value):
@@ -272,6 +286,49 @@ class Watcher:
             self.proc.kill()
 
 
+class Monitor:
+    """The app's engine without a UI (`atm-probe monitor`), polling every 2 s like the app and keeping its
+    state in a new folder in the system temporary directory, read back with `atm-probe dump-state
+    --match-cwd <scenario dir>` (AC9). The folder is removed when the scenario ends."""
+
+    def __init__(self, probe, cwd, roots):
+        self.probe, self.cwd = probe, cwd
+        self.state_dir = tempfile.mkdtemp(prefix="atm-state-")
+        self.proc = subprocess.Popen(
+            [probe, "monitor", "--state-dir", self.state_dir, "--interval", str(MONITOR_INTERVAL), "--duration", "900"] + roots,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+    def dump(self):
+        out = subprocess.run([self.probe, "dump-state", "--json", "--match-cwd", self.cwd, "--state-dir", self.state_dir],
+                             capture_output=True, text=True, timeout=10).stdout
+        try:
+            return json.loads(out)
+        except ValueError:
+            return None
+
+    def until(self, test, timeout):
+        """(time, state) of the first dump that passes `test`, taken when that dump returned; (None, last
+        state) after `timeout`."""
+        deadline = time.time() + timeout
+        while True:
+            state = self.dump()
+            now = time.time()
+            if state is not None and test(state):
+                return now, state
+            if now >= deadline:
+                return None, state
+            time.sleep(0.25)
+
+    def stop(self):
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        shutil.rmtree(self.state_dir, ignore_errors=True)
+
+
 # -- runtimes -------------------------------------------------------------------------------------------
 class Runtime:
     def __init__(self, name, title, argv, probe_root_flag, log_prefix, before_prompt=()):
@@ -344,6 +401,7 @@ class Scenario:
         self.runtime = batch.runtime
         self.cwd = batch.scenario_dir(name)
         self.log, self.results = [], []
+        self.header = []  # extra lines for the scenario log's header
         self.turns = 0
         self.alias = None
         self.failed = None
@@ -538,8 +596,65 @@ def scenario_permission(s):
     time.sleep(5)
 
 
+def scenario_ac9(s):
+    """AC9 (M2): end to end through the app's engine. A turn of more than 10 s ends (where 3a starts: the
+    reply visible on the screen, or the data source's completion time when the screen shows none) → within
+    10 s `dump-state` lists it in 「等你处理」 and the notification log has one more request. Input once more
+    in the same session → within 10 s it is no longer listed."""
+    monitor = Monitor(s.batch.probe, s.cwd, s.batch.probe_roots(s.cwd))
+    s.header.append(f"- app engine: `atm-probe monitor --interval {MONITOR_INTERVAL:g}` with a new state folder, read with "
+                    "`atm-probe dump-state --json --match-cwd <scenario dir>` every 0.25 s; a time is taken when the dump returns")
+    try:
+        time.sleep(MONITOR_INTERVAL + 1)  # the engine has polled before the CLI starts
+        base = monitor.dump() or {}
+        before = base.get("notifications")
+        s.note(f"dump-state before the launch: {len(base.get('attention', []))} in 「等你处理」, {before} notification request(s)")
+        if before is None:
+            s.failed = "dump-state unreadable before the launch"
+            return
+        launched, marker = s.launch(LONG_PROMPT)
+        s.running_after(launched)
+        reply = s.reply_seen(marker)
+        completed = s.event_for(lambda e: e["state"] == "completed", launched, 150)
+        end, start_label = reply, "turn ended: reply visible on the screen (3a)"
+        if reply is None and completed:
+            end = iso_to_epoch(completed.get("statusUpdatedAt"))
+            start_label = "turn ended: data-source completion time (3a; reply not found on the screen)"
+        if end is None:
+            s.failed = "the turn never ended"
+            return
+        s.note(f"turn length in the data source: {completed and completed.get('turnSeconds')} s")
+        listed_at, state = monitor.until(lambda d: d["attention"] and d["notifications"] > before, max(0.0, end + 30 - time.time()))
+        entry = (state or {}).get("attention") or [{}]
+        s.measure("AC9", "listed in 「等你处理」 and one more notification request", start_label, end,
+                  "dump-state lists it and counts the request", listed_at and {"_recv": listed_at}, limit=AC9_LIMIT,
+                  note=f"{entry[0].get('runtime')}/{entry[0].get('source')}, reason {entry[0].get('reason')}")
+        time.sleep(4)
+        held = monitor.dump() or {}
+        added = held.get("notifications", before) - before
+        s.results.append({"row": "AC9", "signal": "notification requests added by the turn", "start": "before the launch",
+                          "end": "4 s after it was listed", "value": added, "limit": "1", "pass": added == 1,
+                          "note": f"{len(held.get('attention', []))} in 「等你处理」"})
+        if added != 1:
+            s.failed = s.failed or f"AC9 {added} notification request(s) added"
+        pressed, marker2 = s.type_turn(SHORT_PROMPT)
+        left_at, state = monitor.until(lambda d: not d["attention"], 30)
+        handled = (state or {}).get("handled") or [{}]
+        s.measure("AC9", "no longer listed in 「等你处理」", "Enter pressed in the same session", pressed,
+                  "dump-state no longer lists it", left_at and {"_recv": left_at}, limit=AC9_LIMIT,
+                  note=f"handled by {handled[-1].get('handledBy')}")
+        s.reply_seen(marker2, 120)
+        time.sleep(MONITOR_INTERVAL + 1)
+        final = monitor.dump() or {}
+        s.note(f"after the second reply: {len(final.get('attention', []))} in 「等你处理」, "
+               f"{final.get('notifications')} notification request(s) in total")
+    finally:
+        monitor.stop()
+
+
 SCENARIOS = {"first-long": scenario_first_long, "abort": scenario_abort, "kill": scenario_kill,
-             "permission": scenario_permission}
+             "permission": scenario_permission, "ac9": scenario_ac9}
+DEFAULT_SCENARIOS = ["first-long", "abort", "kill", "permission"]
 
 
 # -- output -----------------------------------------------------------------------------------------------
@@ -550,6 +665,7 @@ def render_scenario(batch, s, version):
     lines.append(f"- probe: `atm-probe watch --match-cwd <scenario dir> --interval {WATCH_INTERVAL}`; aliases are per run")
     lines.append(f"- input: first prompt as a command-line argument; later keys only through the screen gate "
                  f"({s.term.bytes_written if s.term else 0} byte(s) written in this scenario)")
+    lines += s.header
     if s.term and s.term.stopped:
         lines.append(f"- **screen gate stopped the CLI**: {s.term.stopped}")
     lines += ["", "## Measurements", "", "| row | signal | start | end | value (s) | limit | result | note |",
@@ -598,7 +714,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("runtime", choices=sorted(RUNTIMES))
     parser.add_argument("--out-dir", required=True)
-    parser.add_argument("--scenarios", nargs="+", choices=list(SCENARIOS), default=list(SCENARIOS))
+    parser.add_argument("--scenarios", nargs="+", choices=list(SCENARIOS), default=DEFAULT_SCENARIOS)
     parser.add_argument("--claude-trusted-parent", help="existing folder that Claude Code already trusts (claude only)")
     parser.add_argument("--codex-model", default="gpt-6.2-astra",
                         help="model for the isolated Codex config (codex only; default: one Codex CLI 0.167 accepts with a ChatGPT sign-in)")
@@ -616,6 +732,7 @@ def main():
     batch = Batch(args)
     batch.scenario_results = []
     before = {p: sha256(os.path.expanduser(p)) for p in GUARDED_FILES}
+    marks_before = {p: mark_lines(os.path.expanduser(p)) for p in GUARDED_FILES}
     print("guarded files before:", json.dumps(before, indent=1))
     written = []
     try:
@@ -670,8 +787,13 @@ def main():
             batch.safety.append((True, f"S.2 auth.json copy at the end {'is identical to' if same else '**differs from**'} the original "
                                        f"(original {'unchanged' if r.get('original_sha_start') == r.get('original_sha_end') else 'changed'} during the batch); the copy was not written back"))
     after = {p: sha256(os.path.expanduser(p)) for p in GUARDED_FILES}
+    marks_after = {p: mark_lines(os.path.expanduser(p)) for p in GUARDED_FILES}
     print("guarded files after:", json.dumps(after, indent=1))
     batch.safety.insert(0, (before == after, "AC4a the three guarded files are byte-for-byte identical before and after"))
+    counts = [marks_before[p] for p in GUARDED_FILES] + [marks_after[p] for p in GUARDED_FILES]
+    batch.safety.insert(1, (all(c in (0, "missing") for c in counts),
+                            "AC4b lines naming the project (`grep -ci \"agent-task-monitor\\|AgentTaskMonitor\"`) in the three guarded files: "
+                            f"before {'/'.join(map(str, counts[:3]))}, after {'/'.join(map(str, counts[3:]))}"))
 
     if args.runtime == "claude":
         batch.safety.append((None, claude_writes(batch.marker)))

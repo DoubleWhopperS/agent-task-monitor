@@ -102,6 +102,9 @@ python3 -m unittest scripts/test_screen_gate.py scripts/test_run_scenarios.py sc
 # 每个场景都会起真实会话，消耗少量额度
 python3 scripts/run-scenarios.py codex --out-dir docs/probe-logs
 python3 scripts/run-scenarios.py claude --claude-trusted-parent <一个 Claude Code 已经信任的文件夹> --out-dir docs/probe-logs
+# M2 AC9：经应用引擎（atm-probe monitor）的端到端，记录在 docs/probe-logs/m2/
+python3 scripts/run-scenarios.py codex --scenarios ac9 --out-dir docs/probe-logs/m2
+python3 scripts/run-scenarios.py claude --scenarios ac9 --claude-trusted-parent <同上> --out-dir docs/probe-logs/m2
 ```
 
 Antigravity 和 `codex exec` 的记录来自 M1 首轮的驱动脚本（提交 `76ef804` 里的 `scripts/run-scenarios.py`，print 模式），返工后的脚本不再包含这两种模式。
