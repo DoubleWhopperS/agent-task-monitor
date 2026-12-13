@@ -42,7 +42,9 @@ def switch():
     switched = True
     draw(STATIC["command-center"])
 
-if mode in STATIC:
+if mode == "dsr":
+    os.write(1, b"\x1b[2J\x1b[10;5H\x1b[6n")  # cursor position query right after a move
+elif mode in STATIC:
     switched = True  # the first screen is already not a test screen
     draw(STATIC[mode])
 else:
@@ -188,6 +190,26 @@ class ScreenGateTests(unittest.TestCase):
             term.press("ctrl-c")  # not on the input screen's list
         self.assert_stopped(term)
         self.assertEqual(self.received(), [])
+
+
+    def test_cursor_position_query_is_answered_with_the_position_at_the_query(self):
+        env = {"PATH": os.environ.get("PATH", ""), "TERM": "xterm-256color", "HOME": self.dir}
+        term = screen_gate.GatedTerminal([sys.executable, "-I", self.fake, "dsr", self.record, "0"],
+                                         self.dir, env, screen_gate.POLICIES["codex"], rows=24, cols=100)
+        self.terminals.append(term)
+        deadline = time.time() + 10
+        while not self.received() and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(b"".join(bytes.fromhex(r["bytes"]) for r in self.received()), b"\x1b[10;5R")
+        self.assertEqual(term.bytes_written, 0, "query replies are not user input")
+
+    def test_exec_failure_does_not_return_into_the_driver(self):
+        env = {"PATH": os.environ.get("PATH", ""), "TERM": "xterm-256color", "HOME": self.dir}
+        term = screen_gate.GatedTerminal([sys.executable, "-I", self.fake, "ok", self.record, "0"],
+                                         os.path.join(self.dir, "missing-folder"), env, screen_gate.POLICIES["codex"])
+        self.terminals.append(term)
+        _, status = os.waitpid(term.pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 127)
 
 
 class ScreenEmulatorTests(unittest.TestCase):

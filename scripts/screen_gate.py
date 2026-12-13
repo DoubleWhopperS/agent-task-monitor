@@ -349,8 +349,11 @@ class GatedTerminal:
             raise SystemExit(f"{argv[0]} not found on PATH")
         pid, fd = pty.fork()
         if pid == 0:
-            os.chdir(cwd)
-            os.execve(executable, [executable] + argv[1:], env)
+            try:
+                os.chdir(cwd)
+                os.execve(executable, [executable] + argv[1:], env)
+            finally:
+                os._exit(127)  # never fall back into the driver's own code
         self.pid, self.fd = pid, fd
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         self.screen = Screen(rows, cols)
@@ -381,7 +384,12 @@ class GatedTerminal:
                 self.debug.flush()
             self._answer_queries(data)
             with self.changed:
-                self.screen.feed(data)
+                # A cursor position query is answered with the position at the point of the query.
+                parts = data.split(b"\x1b[6n")
+                for index, part in enumerate(parts):
+                    self.screen.feed(part)
+                    if index < len(parts) - 1:
+                        self._raw_write(f"\x1b[{self.screen.y + 1};{self.screen.x + 1}R".encode())
                 self.version += 1
                 self.history.append((time.time(), self.version))
                 text = self.screen.text()
@@ -394,11 +402,8 @@ class GatedTerminal:
             self.changed.notify_all()
 
     def _answer_queries(self, data):
-        # Terminal capability queries are answered on the output side; they carry no user input.
-        if b"\x1b[6n" in data:
-            with self.changed:
-                y, x = self.screen.y, self.screen.x
-            self._raw_write(f"\x1b[{y + 1};{x + 1}R".encode())
+        # Replies to terminal capability queries, as any terminal sends them; only when the TUI asks,
+        # never user input, and not counted in bytes_written. Cursor position is answered in _pump.
         if b"\x1b[c" in data or b"\x1b[0c" in data:
             self._raw_write(b"\x1b[?62;22c")
         for code in re.findall(rb"\x1b\](1[01]);\?", data):
@@ -475,36 +480,37 @@ class GatedTerminal:
             raise UnsafeScreen(self.stopped)
         return version, text
 
+    def _send(self, key, data):
+        """Gate check and write under the screen lock, so no new output is applied in between."""
+        with self.changed:
+            version, text = self._gate(key)
+            self._write(data)
+            return version, text, time.time()
+
     def press(self, key, settle=3.0):
         """Sends one key, waits (up to `settle`) for the screen to react, and returns when it was sent."""
-        version, _ = self._gate(key)
-        self._write(KEYS[key])
-        sent = time.time()
+        version, _, sent = self._send(key, KEYS[key])
         self.wait(lambda v, _: v > version, settle)
         return sent
 
     def type(self, text):
-        """Types `text` one character at a time; each character must be echoed on a test screen."""
+        """Types `text` in writes of one visible character (with any whitespace before it); each write
+        must be echoed on a test screen before the next one is sent."""
+        writes = re.findall(r"\s*\S", text)
+        if "".join(writes) != text:
+            raise ValueError("text must not end with whitespace: its echo could not be checked")
         typed = ""
-        for ch in text:
-            version, screen = self._gate("text")
-            typed += ch
+        for chunk in writes:
+            typed += chunk
             target = squeeze(typed)[-40:]
-            before = squeeze(screen).count(target) if target else 0
+            version, screen, _ = self._send("text", chunk.encode())
+            before = squeeze(screen).count(target)
 
             def echoed(v, now):
-                if v <= version:
-                    return False
-                if target and squeeze(now).count(target) <= before:
-                    return False
-                return self.policy.classify(now) is not None
-            self._write(ch.encode())
-            if ch.isspace():
-                # A space is not visible on its own; it is checked with the next character.
-                self.wait(lambda v, now: v > version or bool(self.stopped), 1.0)
-            elif self.wait(echoed, self.ECHO_TIMEOUT) is None:
+                return v > version and squeeze(now).count(target) > before and self.policy.classify(now) is not None
+            if self.wait(echoed, self.ECHO_TIMEOUT) is None:
                 if not self.stopped:
-                    self._stop(f"character not echoed on a test screen (after {len(typed)} of {len(text)})")
+                    self._stop(f"input not echoed on a test screen (after {len(typed)} of {len(text)} characters)")
                 raise UnsafeScreen(self.stopped)
             time.sleep(self.CHAR_DELAY)
 

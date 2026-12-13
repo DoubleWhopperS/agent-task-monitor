@@ -7,7 +7,7 @@
 
 | Runtime | CLI 入口等级 | GUI 入口等级 | 「等待确认/输入」能否识别 |
 | :-- | :-- | :-- | :-- |
-| Claude Code | **完整支持** | 未验证（按「仅基础监测」显示） | CLI：能（`status=waiting`，0.36 s） |
+| Claude Code | **完整支持** | 未验证（按「仅基础监测」显示） | CLI：能（`status=waiting`，0.28 s） |
 | Codex | **完整支持** | 未验证（按「仅基础监测」显示） | CLI：不能（审批请求不写入 rollout） |
 | Antigravity | **仅基础监测** | 未验证（按「仅基础监测」显示） | 未验证 |
 
@@ -19,13 +19,13 @@
 
 | 编号 | 信号 | 起点 → 终点 | Claude Code CLI | Codex CLI | 门槛 |
 | :-- | :-- | :-- | :-- | :-- | :-- |
-| 3a | 已完成 | 回复出现在终端 → 探测器报 `completed` | 首轮 0.52 s，后续轮 0.13 s[^c1] | 首轮 0.35 s，后续轮 0.34 s[^x1] | ≤ 5 s，两者达标 |
-| 3b | 运行中 | 数据源写下开始记录（Claude：注册表 `statusUpdatedAt`；Codex：`task_started` 时间戳）→ 报 `running` | 首轮 0.51 s，后续轮 0.16 s[^c1] | 首轮 0.01 s，后续轮 0.49 s[^x1] | ≤ 5 s，两者达标 |
-| 3b（只记录） | 运行中 | 你提交 → 报 `running`。首轮的提示作为启动参数传入，「提交」即启动 CLI 的时刻 | 首轮 1.05 s，后续轮 0.17 s[^c1] | 首轮 2.06 s，后续轮 0.54 s[^x1] | 不设门槛 |
-| 3c | 运行时长不被低估 | 新会话首轮跑 12 s 任务，探测器按数据源时间戳算出这一轮的时长（`turnSeconds`） | 18.96 s[^c1] | 19.13 s[^x1] | ≥ 10 s，两者达标 |
-| 3d | 进程在运行中消失 | 向 CLI 进程组发 SIGKILL → 报 `aborted`；之后 10 s 内没有报过 `completed` | 0.08 s，未报 `completed`[^c3] | 0.12 s，未报 `completed`[^x3] | ≤ 5 s，两者达标 |
-| 3e | 你回到会话 | 完成后在同一进程里再次提交（按下回车）→ 离开 `completed` | 0.17 s，变为 `running/busy`[^c1] | 0.54 s，变为 `running/task_started`[^x1] | ≤ 5 s，两者达标 |
-| 3f | 手动中止 | 在运行画面按 Esc → 离开 `running`；记录探测器报的状态 | 0.08 s，报 `completed/idle`：**中止显示为已完成**[^c2] | 0.13 s，报 `aborted/turn_aborted`[^x2] | ≤ 5 s；只记录 |
+| 3a | 已完成 | 回复出现在终端 → 探测器报 `completed` | 首轮 0.09 s，后续轮 0.51 s[^c1] | 首轮 0.15 s，后续轮 0.34 s[^x1] | ≤ 5 s，两者达标 |
+| 3b | 运行中 | 数据源写下开始记录（Claude：注册表 `statusUpdatedAt`；Codex：`task_started` 时间戳）→ 报 `running` | 首轮 0.12 s，后续轮 0.49 s[^c1] | 首轮 0.51 s，后续轮 0.14 s[^x1] | ≤ 5 s，两者达标 |
+| 3b（只记录） | 运行中 | 你提交 → 报 `running`。首轮的提示作为启动参数传入，「提交」即启动 CLI 的时刻 | 首轮 0.53 s，后续轮 0.50 s[^c1] | 首轮 6.08 s，后续轮 0.21 s[^x1] | 不设门槛 |
+| 3c | 运行时长不被低估 | 新会话首轮跑 12 s 任务，探测器按数据源时间戳算出这一轮的时长（`turnSeconds`） | 20.95 s[^c1] | 32.95 s[^x1] | ≥ 10 s，两者达标 |
+| 3d | 进程在运行中消失 | 向 CLI 进程组发 SIGKILL → 报 `aborted`；之后 10 s 内没有报过 `completed` | 0.08 s，未报 `completed`[^c3] | 0.06 s，未报 `completed`[^x3] | ≤ 5 s，两者达标 |
+| 3e | 你回到会话 | 完成后在同一进程里再次提交（按下回车）→ 离开 `completed` | 0.50 s，变为 `running/busy`[^c1] | 0.21 s，变为 `running/task_started`[^x1] | ≤ 5 s，两者达标 |
+| 3f | 手动中止 | 在运行画面按 Esc → 离开 `running`；记录探测器报的状态 | 0.13 s，报 `completed/idle`：**中止显示为已完成**[^c2] | 0.10 s，报 `aborted/turn_aborted`[^x2] | ≤ 5 s；只记录 |
 
 ## 矩阵
 
@@ -37,11 +37,11 @@
 
 | 信号 | CLI（终端 `claude`，`entrypoint=cli`） | GUI（Claude 桌面端，`entrypoint=claude-desktop`） |
 | :-- | :-- | :-- |
-| 运行中 | 实测可读：`status=busy`。数据源写下后 0.51 / 0.16 s 报出（首轮 / 后续轮）。[^c1] | 未验证[^g] |
-| 已完成 | 实测可读：`busy → idle`。回复出现后 0.52 / 0.13 s。[^c1] | 未验证[^g] |
-| 等待确认/输入 | 实测可读：`status=waiting`。审批框出现后 0.36 s。[^c4] | 未验证[^g] |
+| 运行中 | 实测可读：`status=busy`。数据源写下后 0.12 / 0.49 s 报出（首轮 / 后续轮）。[^c1] | 未验证[^g] |
+| 已完成 | 实测可读：`busy → idle`。回复出现后 0.09 / 0.51 s。[^c1] | 未验证[^g] |
+| 等待确认/输入 | 实测可读：`status=waiting`。审批框出现后 0.28 s。[^c4] | 未验证[^g] |
 | 异常中断 | 实测可读：进程在运行中被杀，注册表残留 `busy` 且进程已不在，0.08 s 判为中止。手动中止（Esc）写回 `idle`，显示为已完成（3f）。[^c3][^c2] | 未验证[^g] |
-| 你回到会话 | 实测可读：完成后在同一进程再次提交，`idle → busy`，0.17 s。[^c1] | 未验证[^g] |
+| 你回到会话 | 实测可读：完成后在同一进程再次提交，`idle → busy`，0.50 s。[^c1] | 未验证[^g] |
 | 子会话归属 | 不可读：子代理在同一进程里后台运行，注册表没有独立条目，也没有父子字段（M1 首轮记录）。[^m1c] | 未验证[^g] |
 
 ### Codex
@@ -50,11 +50,11 @@
 
 | 信号 | CLI（交互式 `codex`，`source=cli`） | GUI（Codex Desktop，`source=vscode`） |
 | :-- | :-- | :-- |
-| 运行中 | 实测可读：`task_started`。数据源写下后 0.01 / 0.49 s 报出（首轮 / 后续轮）。[^x1] | 未验证[^g] |
-| 已完成 | 实测可读：`task_complete`。回复出现后 0.35 / 0.34 s。[^x1] | 未验证[^g] |
+| 运行中 | 实测可读：`task_started`。数据源写下后 0.51 / 0.14 s 报出（首轮 / 后续轮）。[^x1] | 未验证[^g] |
+| 已完成 | 实测可读：`task_complete`。回复出现后 0.15 / 0.34 s。[^x1] | 未验证[^g] |
 | 等待确认/输入 | 不可读：审批请求不写入 rollout，审批框显示期间仍是 `task_started`；拒绝后写入 `turn_aborted`。[^x4] | 未验证[^g] |
-| 异常中断 | 实测可读：Esc 中止后写入 `turn_aborted`，0.13 s；进程被杀后，该工作目录下已无 `codex` 进程，0.12 s 判为中止。[^x2][^x3] | 未验证[^g] |
-| 你回到会话 | 实测可读：同一 rollout 出现新的 `task_started`，回车后 0.54 s。[^x1] | 未验证[^g] |
+| 异常中断 | 实测可读：Esc 中止后写入 `turn_aborted`，0.10 s；进程被杀后，该工作目录下已无 `codex` 进程，0.06 s 判为中止。[^x2][^x3] | 未验证[^g] |
+| 你回到会话 | 实测可读：同一 rollout 出现新的 `task_started`，回车后 0.21 s。[^x1] | 未验证[^g] |
 | 子会话归属 | 实测可读：子会话有独立 rollout，`source.subagent.thread_spawn` 加 `parent_thread_id` 指向父会话；子会话写下 `task_started` 后 0.17 s 报出该子会话及其父会话（M1 首轮记录，当时 Codex 在真实目录里运行）。[^m1x] | 未验证[^g] |
 
 ### Antigravity
@@ -89,7 +89,7 @@
 2. **Antigravity IDE 库镜像 CLI 会话**：IDE 库里会出现 `source=CORTEX_TRAJECTORY_SOURCE_CLI` 的同 ID 行，状态与 CLI 库不一致；以 CLI 库为准，去重。
 3. **Antigravity presence 锁**：IDE 下表示「当前打开的会话」，CLI 下在运行中途也可能释放，不能直接当作进程存活。
 4. **Claude 注册表 `procStart`** 是 UTC 时间，没有时区标记；用它和进程实际启动时间比对，可以识别 PID 复用。
-5. **Claude 的轮次起点**：注册表只保留最近一次状态变化，一轮结束后就看不到它从何时开始。探测器在第一次看到 `busy` / `waiting` 时记下 `statusUpdatedAt` 作为这一轮的起点（`turnStartedAt`）；M2 的 10 秒过滤要依赖持续轮询，轮询漏掉整轮时起点未知。
+5. **轮次起点（`turnStartedAt`）**：Claude 注册表只保留最近一次状态变化，一轮结束后就看不到它从何时开始。探测器在第一次看到 `busy` 时记下 `statusUpdatedAt` 作为起点；首次看到时已是 `waiting`，或整轮落在两次轮询之间，起点记为未知（空），M2 的 10 秒过滤遇到未知起点不能过滤。Codex 取本轮最早的 `user_message` / `task_started`；一轮没有完成记录就出现新的 `task_started`（进程被杀后恢复会话），按新一轮计。
 6. **僵尸进程**：被杀但还没被父进程回收的进程对 `kill(pid, 0)` 仍返回存在，需要检查 `SZOMB`。
 7. **Codex 进程存活**：rollout 不记录 pid，也不会一直打开，只能按「同一工作目录下有没有、且在该会话最后活动之前就已启动的 `codex` 进程」推断；同一目录同时开着多个会话时仍可能误判。
 

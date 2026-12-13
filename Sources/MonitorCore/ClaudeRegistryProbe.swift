@@ -23,8 +23,10 @@ public final class ClaudeRegistryProbe: SessionProbe {
     /// An idle session whose status changed later than this after start has finished at least one turn.
     public static let completedAfterStart: TimeInterval = 2
     /// Start of the current or last turn per session. The registry keeps only the latest status change,
-    /// so the moment a turn started is remembered from the poll that first saw it busy or waiting.
-    private var turns: [String: (start: Date, active: Bool)] = [:]
+    /// so the moment a turn started is remembered from the poll that first saw it busy. `end` is the
+    /// status time when the turn was seen to finish; a later status time that was never seen busy means
+    /// a whole turn happened between polls, and its start is unknown.
+    private var turns: [String: (start: Date?, active: Bool, end: Date?)] = [:]
 
     public init(root: URL = DefaultRoots.claudeSessions, processes: ProcessInspecting = LiveProcessTable()) {
         self.root = root
@@ -54,21 +56,35 @@ public final class ClaudeRegistryProbe: SessionProbe {
             observation.turnStartedAt = trackTurn(observation)
             sessions.append(observation)
         }
-        let present = Set(sessions.map(\.sessionID))
-        turns = turns.filter { present.contains($0.key) }
+        // A file that failed to decode this time (e.g. read while being rewritten) keeps its turn.
+        if failures == 0 {
+            let present = Set(sessions.map(\.sessionID))
+            turns = turns.filter { present.contains($0.key) }
+        }
         let status: SourceStatus = (candidates > 0 && failures == candidates) ? .readLimited("registry format not recognised") : .ok
         return [ProbeResult(runtime: .claudeCode, source: source, status: status, sessions: sessions)]
     }
 
     private func trackTurn(_ observation: SessionObservation) -> Date? {
         let key = observation.sessionID
+        let at = observation.statusUpdatedAt
         guard observation.state == .running || observation.state == .waiting else {
-            turns[key]?.active = false
-            return turns[key]?.start
+            guard var turn = turns[key] else { return nil }
+            if turn.active {
+                turn.active = false
+                turn.end = at
+                turns[key] = turn
+                return turn.start
+            }
+            if turn.end == at { return turn.start }
+            turns[key] = nil // the status moved again without a busy poll: this turn's start is unknown
+            return nil
         }
         if let turn = turns[key], turn.active { return turn.start }
-        let start = observation.statusUpdatedAt ?? Date()
-        turns[key] = (start, true)
+        // First sighting of a turn. `busy` carries the time it became busy. A turn first seen at a
+        // permission prompt (`waiting`) started earlier than its status time: unknown.
+        let start = observation.state == .running ? at : nil
+        turns[key] = (start, true, nil)
         return start
     }
 

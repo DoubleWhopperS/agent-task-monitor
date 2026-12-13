@@ -9,13 +9,13 @@
 
 | row | signal | start | end | value (s) | limit | result | note |
 | :-- | :-- | :-- | :-- | --: | :-- | :-- | :-- |
-| 3d | process gone mid-turn | SIGKILL sent | probe reports aborted | 0.12 | <= 5 | pass |  |
+| 3d | process gone mid-turn | SIGKILL sent | probe reports aborted | 0.06 | <= 5 | pass |  |
 | 3d | never reported completed after the kill | SIGKILL sent | 10 s later | 0 | 0 | pass |  |
 
 ## Driver actions
 
 - t+0.00s launched the CLI with the first prompt as an argument (no keys)
-- t+9.17s sent SIGKILL to the CLI process group
+- t+7.65s sent SIGKILL to the CLI process group
 
 ## Probe observations
 
@@ -23,5 +23,5 @@ lag = when the probe saw the change minus the data source's own timestamp for it
 
 | t (s) | event | session | entry (raw) | state | raw status | lag (s) | alive | turn (s) |
 | --: | :-- | :-- | :-- | :-- | :-- | --: | :-- | --: |
-| 3.12 | appeared | s1 | cli (cli) | running | task_started | 0.17 | yes | - |
-| 9.29 | change | s1 | cli (cli) | aborted | task_started | 6.33 | no | - |
+| 1.58 | appeared | s1 | cli (cli) | running | task_started | 0.42 | yes | - |
+| 7.71 | change | s1 | cli (cli) | aborted | task_started | 6.55 | no | - |

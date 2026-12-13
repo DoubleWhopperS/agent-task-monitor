@@ -100,6 +100,10 @@ import Testing
         fold("40.000", "turn_aborted")
         fold("50.000", "task_started")
         #expect(summary.turnStartedAt == at("50.000"))
+        // The process is killed: no completion record. A resumed session starts a new turn.
+        fold("58.000", "user_message")
+        fold("59.500", "task_started")
+        #expect(summary.turnStartedAt == at("59.500"))
     }
 
     @Test func approvalRequestClearsWhenTheTurnMovesOn() {

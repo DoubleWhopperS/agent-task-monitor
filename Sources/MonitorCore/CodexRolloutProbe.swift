@@ -22,6 +22,7 @@ public final class CodexRolloutProbe: SessionProbe {
         /// Earliest `user_message` / `task_started` timestamp of the current or last turn.
         var turnStartedAt: Date?
         var turnOpen = false
+        var turnHasTaskStarted = false
     }
 
     private struct Cached {
@@ -234,14 +235,20 @@ public final class CodexRolloutProbe: SessionProbe {
         case "event_msg":
             guard let eventType = payload["type"] as? String else { return }
             if eventType == "task_started" || eventType == "user_message" {
-                if !summary.turnOpen {
+                // A second task_started in an open turn means the previous turn ended without a
+                // completion record (the process was killed): a new turn starts here.
+                let newTurn = !summary.turnOpen || (eventType == "task_started" && summary.turnHasTaskStarted)
+                if newTurn {
                     summary.turnStartedAt = timestamp
                     summary.turnOpen = true
+                    summary.turnHasTaskStarted = false
                 } else if let timestamp, let start = summary.turnStartedAt, timestamp < start {
                     summary.turnStartedAt = timestamp
                 }
+                if eventType == "task_started" { summary.turnHasTaskStarted = true }
             } else if eventType == "task_complete" || eventType == "turn_aborted" {
                 summary.turnOpen = false
+                summary.turnHasTaskStarted = false
             }
             if lifecycleTypes.contains(eventType) {
                 summary.lastLifecycle = eventType

@@ -14,10 +14,10 @@
 ## Driver actions
 
 - t+0.00s launched the CLI with the first prompt as an argument (no keys)
-- t+9.87s approval prompt on the screen
-- t+21.89s held at the approval prompt for 10 s
-- t+21.89s declined with Esc
-- t+27.09s closed the terminal (SIGHUP)
+- t+30.35s approval prompt on the screen
+- t+42.40s held at the approval prompt for 10 s
+- t+42.40s declined with Esc
+- t+47.61s closed the terminal (SIGHUP)
 
 ## Probe observations
 
@@ -25,6 +25,6 @@ lag = when the probe saw the change minus the data source's own timestamp for it
 
 | t (s) | event | session | entry (raw) | state | raw status | lag (s) | alive | turn (s) |
 | --: | :-- | :-- | :-- | :-- | :-- | --: | :-- | --: |
-| 3.68 | appeared | s1 | cli (cli) | running | task_started | 0.32 | yes | - |
-| 22.15 | change | s1 | cli (cli) | aborted | turn_aborted | 0.26 | yes | - |
-| 27.27 | change | s1 | cli (cli) | aborted | turn_aborted | 5.37 | no | - |
+| 12.86 | appeared | s1 | cli (cli) | running | task_started | 0.32 | yes | - |
+| 42.56 | change | s1 | cli (cli) | aborted | turn_aborted | 0.15 | yes | - |
+| 47.67 | change | s1 | cli (cli) | aborted | turn_aborted | 5.26 | no | - |

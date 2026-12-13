@@ -80,6 +80,54 @@ import Testing
         #expect(observe()?.turnStartedAt == Date(timeIntervalSince1970: 1_768_471_300))
     }
 
+    /// A registry directory with one live session whose status can be rewritten between polls.
+    struct Registry {
+        let root: URL
+        let probe: ClaudeRegistryProbe
+        init() throws {
+            root = FileManager.default.temporaryDirectory.appendingPathComponent("atm-tests-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            probe = ClaudeRegistryProbe(root: root, processes: StubProcesses(alive: [4242]))
+        }
+        func write(_ status: String, at seconds: Int) throws {
+            let record = #"{"pid":4242,"sessionId":"\#(uuid(402))","cwd":"/work/demo","startedAt":1768471200000,"status":"\#(status)","statusUpdatedAt":\#(seconds)000}"#
+            try Data(record.utf8).write(to: root.appendingPathComponent("4242.json"))
+        }
+        func observe() -> SessionObservation? { probe.observe()[0].sessions.session(uuid(402)) }
+    }
+
+    @Test func aTurnBetweenTwoPollsHasNoStart() throws {
+        let registry = try Registry()
+        try registry.write("busy", at: 1_768_471_210)
+        _ = registry.observe()
+        try registry.write("idle", at: 1_768_471_230)
+        #expect(registry.observe()?.turnStartedAt == Date(timeIntervalSince1970: 1_768_471_210))
+        try registry.write("idle", at: 1_768_471_500) // a short turn went busy and idle between polls
+        let next = try #require(registry.observe())
+        #expect(next.turnStartedAt == nil)
+        #expect(turnSeconds(next) == nil)
+    }
+
+    @Test func aTurnFirstSeenAtAPermissionPromptHasNoStart() throws {
+        let registry = try Registry()
+        try registry.write("waiting", at: 1_768_471_250)
+        #expect(registry.observe()?.turnStartedAt == nil)
+        try registry.write("busy", at: 1_768_471_255)
+        #expect(registry.observe()?.turnStartedAt == nil)
+        try registry.write("idle", at: 1_768_471_260)
+        #expect(registry.observe().flatMap(turnSeconds) == nil)
+    }
+
+    @Test func aFailedReadKeepsTheTurnStart() throws {
+        let registry = try Registry()
+        try registry.write("busy", at: 1_768_471_210)
+        _ = registry.observe()
+        try Data("{\"pid\":42".utf8).write(to: registry.root.appendingPathComponent("4242.json")) // caught mid-write
+        _ = registry.probe.observe()
+        try registry.write("waiting", at: 1_768_471_225)
+        #expect(registry.observe()?.turnStartedAt == Date(timeIntervalSince1970: 1_768_471_210))
+    }
+
     @Test func procStartIsAcceptedInUTC() {
         var stub = processes
         stub.startTimes[1001] = Date(timeIntervalSince1970: 1_768_471_200) // Thu Jan 15 10:00:00 2026 UTC

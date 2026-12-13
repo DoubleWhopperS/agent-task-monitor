@@ -15,7 +15,7 @@
 ## Driver actions
 
 - t+0.00s launched the CLI with the first prompt as an argument (no keys)
-- t+6.58s sent SIGKILL to the CLI process group
+- t+6.60s sent SIGKILL to the CLI process group
 
 ## Probe observations
 
@@ -23,5 +23,5 @@ lag = when the probe saw the change minus the data source's own timestamp for it
 
 | t (s) | event | session | entry (raw) | state | raw status | lag (s) | alive | turn (s) |
 | --: | :-- | :-- | :-- | :-- | :-- | --: | :-- | --: |
-| 0.55 | appeared | s1 | cli (cli) | running | busy | 0.23 | yes | - |
-| 6.66 | change | s1 | cli (cli) | aborted | busy | 6.34 | no | - |
+| 0.56 | appeared | s1 | cli (cli) | running | busy | 0.31 | yes | - |
+| 6.69 | change | s1 | cli (cli) | aborted | busy | 6.44 | no | - |

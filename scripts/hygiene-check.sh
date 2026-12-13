@@ -96,18 +96,21 @@ if [ -z "$uuids" ]; then pass "AC-H.2c no UUIDs in docs/probe-logs (working tree
 IMG_EXT='\.(png|jpe?g|gif|webp|heic|heif|tiff?|bmp|svg|ico)$'
 VID_EXT='\.(mp4|mov|m4v|webm|avi|mkv)$'
 images=$(worktree | tr '\0' '\n' | grep -i -E "$IMG_EXT")
+# True if stdin (a MANIFEST.txt) has the line "<sha256>  <path>" or "<sha256> *<path>", compared literally.
+listed() { awk -v s="$1" -v p="$2" '$0 == s "  " p || $0 == s " *" p { found = 1 } END { exit !found }'; }
 bad_images=""
-for img in $images; do
+while IFS= read -r img; do
+  [ -n "$img" ] || continue
   sum=$(shasum -a 256 "$img" | awk '{print $1}')
-  grep -q -E "^$sum[[:space:]]+\*?$img\$" docs/assets/MANIFEST.txt 2>/dev/null || bad_images+="$img"$'\n'
-done
+  listed "$sum" "$img" < docs/assets/MANIFEST.txt 2>/dev/null || bad_images+="$img"$'\n'
+done <<< "$images"
 # Every image version that a commit in BASE..HEAD adds or changes stays public through the history,
 # even if a later commit replaces or removes it. Each such version must be listed with its sha256 in
 # docs/assets/MANIFEST.txt as of that same commit.
 for commit in $(git rev-list "$BASE..HEAD"); do
   while IFS= read -r img; do
     sum=$(git cat-file blob "$commit:$img" | shasum -a 256 | awk '{print $1}')
-    git show "$commit:docs/assets/MANIFEST.txt" 2>/dev/null | grep -q -E "^$sum[[:space:]]+\*?$img\$" \
+    git show "$commit:docs/assets/MANIFEST.txt" 2>/dev/null | listed "$sum" "$img" \
       || bad_images+="$img (version in commit $(git rev-parse --short "$commit"))"$'\n'
   done < <(git diff-tree -m -r --root --no-commit-id --name-only --diff-filter=ACMRT "$commit" | sort -u | grep -i -E "$IMG_EXT")
 done

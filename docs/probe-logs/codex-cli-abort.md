@@ -9,14 +9,14 @@
 
 | row | signal | start | end | value (s) | limit | result | note |
 | :-- | :-- | :-- | :-- | --: | :-- | :-- | :-- |
-| 3f | manual abort | Esc pressed | probe reports a state other than running | 0.13 | <= 5 | pass | reported aborted/turn_aborted |
+| 3f | manual abort | Esc pressed | probe reports a state other than running | 0.1 | <= 5 | pass | reported aborted/turn_aborted |
 
 ## Driver actions
 
 - t+0.00s launched the CLI with the first prompt as an argument (no keys)
-- t+7.59s pressed Esc on the working screen
-- t+12.77s state 5 s later: aborted/turn_aborted
-- t+12.98s closed the terminal (SIGHUP)
+- t+14.27s pressed Esc on the working screen
+- t+19.39s state 5 s later: aborted/turn_aborted
+- t+19.59s closed the terminal (SIGHUP)
 
 ## Probe observations
 
@@ -24,6 +24,6 @@ lag = when the probe saw the change minus the data source's own timestamp for it
 
 | t (s) | event | session | entry (raw) | state | raw status | lag (s) | alive | turn (s) |
 | --: | :-- | :-- | :-- | :-- | :-- | --: | :-- | --: |
-| 1.57 | appeared | s1 | cli (cli) | running | task_started | 0.33 | yes | - |
-| 7.72 | change | s1 | cli (cli) | aborted | turn_aborted | 0.12 | yes | - |
-| 12.83 | change | s1 | cli (cli) | aborted | turn_aborted | 5.23 | no | - |
+| 8.22 | appeared | s1 | cli (cli) | running | task_started | 0.04 | yes | - |
+| 14.37 | change | s1 | cli (cli) | aborted | turn_aborted | 0.10 | yes | - |
+| 19.49 | change | s1 | cli (cli) | aborted | turn_aborted | 5.21 | no | - |

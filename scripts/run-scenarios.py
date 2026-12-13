@@ -313,6 +313,7 @@ class Scenario:
         self.turns = 0
         self.alias = None
         self.failed = None
+        self.term = None
         self.watcher = Watcher(batch.probe, self.cwd, batch.probe_roots(self.cwd))
         time.sleep(1.5)
         self.t0 = time.time()
@@ -364,6 +365,10 @@ class Scenario:
 
     def close(self):
         """Closes the terminal (SIGHUP to the process group), like closing the window; no keys."""
+        if self.term is None:
+            self.watcher.stop()
+            shutil.rmtree(self.cwd, ignore_errors=True)
+            return
         if self.term.alive():
             self.term.kill_group(signal.SIGHUP)
             deadline = time.time() + 6
@@ -510,8 +515,8 @@ def render_scenario(batch, s, version):
     lines.append(f"- recorded: {time.strftime('%Y-%m-%d', time.gmtime(s.t0))}; times are seconds after the probe started")
     lines.append(f"- probe: `atm-probe watch --match-cwd <scenario dir> --interval {WATCH_INTERVAL}`; aliases are per run")
     lines.append(f"- input: first prompt as a command-line argument; later keys only through the screen gate "
-                 f"({s.term.bytes_written} byte(s) written in this scenario)")
-    if s.term.stopped:
+                 f"({s.term.bytes_written if s.term else 0} byte(s) written in this scenario)")
+    if s.term and s.term.stopped:
         lines.append(f"- **screen gate stopped the CLI**: {s.term.stopped}")
     lines += ["", "## Measurements", "", "| row | signal | start | end | value (s) | limit | result | note |",
               "| :-- | :-- | :-- | :-- | --: | :-- | :-- | :-- |"]
@@ -591,7 +596,9 @@ def main():
                 s.failed = f"screen gate: {error}"
             finally:
                 s.close()
-            if s.term.stopped and not s.failed:
+            if s.term is None:
+                s.failed = s.failed or "the CLI could not be started"
+            elif s.term.stopped and not s.failed:
                 s.failed = f"screen gate: {s.term.stopped}"
             batch.scenario_results.append((name, s.failed))
             path = os.path.join(args.out_dir, f"{batch.runtime.log_prefix}-{name}.md")

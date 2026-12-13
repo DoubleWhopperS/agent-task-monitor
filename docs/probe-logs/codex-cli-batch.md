@@ -1,14 +1,14 @@
-# Codex CLI (interactive) · batch atm-scn-12131703b628
+# Codex CLI (interactive) · batch atm-scn-1213171755b3
 
 - runtime version: `0.167.0`; recorded 2026-12-13
 - scenarios: first-long, abort, kill, permission
 
 ## Launch commands
 
-- `CODEX_HOME=<tmp>/atm-codex-home-l79nxj9v codex --ask-for-approval on-request --sandbox read-only -c projects={"<scenario dir>"={trust_level="trusted"}} <prompt>`
-- `CODEX_HOME=<tmp>/atm-codex-home-l79nxj9v codex --ask-for-approval on-request --sandbox read-only -c projects={"<scenario dir>"={trust_level="trusted"}} <prompt>`
-- `CODEX_HOME=<tmp>/atm-codex-home-l79nxj9v codex --ask-for-approval on-request --sandbox read-only -c projects={"<scenario dir>"={trust_level="trusted"}} <prompt>`
-- `CODEX_HOME=<tmp>/atm-codex-home-l79nxj9v codex --ask-for-approval on-request --sandbox read-only -c projects={"<scenario dir>"={trust_level="trusted"}} <prompt>`
+- `CODEX_HOME=<tmp>/atm-codex-home-qlx1fj96 codex --ask-for-approval on-request --sandbox read-only -c projects={"<scenario dir>"={trust_level="trusted"}} <prompt>`
+- `CODEX_HOME=<tmp>/atm-codex-home-qlx1fj96 codex --ask-for-approval on-request --sandbox read-only -c projects={"<scenario dir>"={trust_level="trusted"}} <prompt>`
+- `CODEX_HOME=<tmp>/atm-codex-home-qlx1fj96 codex --ask-for-approval on-request --sandbox read-only -c projects={"<scenario dir>"={trust_level="trusted"}} <prompt>`
+- `CODEX_HOME=<tmp>/atm-codex-home-qlx1fj96 codex --ask-for-approval on-request --sandbox read-only -c projects={"<scenario dir>"={trust_level="trusted"}} <prompt>`
 
 ## AC4a: guarded files (SHA-256 before and after the batch)
 
