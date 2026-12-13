@@ -244,6 +244,73 @@ import Testing
         #expect(engine.snapshot.handled.map(\.handledBy) == [.openedCard])
     }
 
+    /// Sets the modification time of session `id`'s rollout written by `otherRollout`.
+    private func setRolloutModified(_ codex: SyntheticCodex, id: Int, _ date: Date) throws {
+        try FileManager.default.setAttributes(
+            [.modificationDate: date],
+            ofItemAtPath: codex.root.appendingPathComponent("2026/01/15/rollout-2026-01-15T09-58-00-\(uuid(id)).jsonl").path)
+    }
+
+    /// B started first, in an editor (pid 5000), and has been idle long enough that its rollout is just past
+    /// the 48 hour read window, or just inside it; its CLI still runs. A (pid 4242, Terminal) completes in the
+    /// same folder, then its CLI exits.
+    @Test(arguments: [(false, 49.0), (true, 49.0), (false, 47.0), (true, 47.0)])
+    func anIdleSessionBeyondTheReadWindowStillHoldsItsProcess(restart: Bool, idleHours: Double) throws {
+        let codex = try SyntheticCodex()
+        let hours = { (h: Double) in syntheticBase.addingTimeInterval(-h * 3600) }
+        codex.processes.records.append(ProcessRecord(pid: 5000, name: "codex", cwd: SyntheticCodex.cwd,
+                                                     startedAt: hours(idleHours + 1)))
+        try otherRollout(codex, id: 902, start: -(idleHours + 0.9) * 3600,
+                         events: [("task_started", -(idleHours + 0.8) * 3600), ("task_complete", -idleHours * 3600)])
+        try setRolloutModified(codex, id: 902, hours(idleHours))
+        let clock = SharedClock(syntheticBase)
+        let store = temporaryStore()
+        var engine = MonitorEngine(probes: ProbeSet(probes: [codex.probe(clock)]), store: store)
+        let id = try completeCodexTurn(codex, engine, clock)
+        codex.processes.records.removeAll { $0.pid == 4242 }
+        clock.now = syntheticBase.addingTimeInterval(40)
+        if restart { engine = MonitorEngine(probes: ProbeSet(probes: [codex.probe(clock)]), store: store) }
+        engine.poll(now: clock.now)
+        #expect(engine.snapshot.attention.map(\.id) == [id])
+        let target = try #require(engine.openCard(id: id, now: clock.now))
+        let location = try #require(target.location)
+        #expect(location.otherSessionsInFolder == [hours(idleHours)], "B, read or not")
+        let tree = JumpBackTests.ProcessTree(alive: [5000], records: codex.processes.records, parents: [5000: 610, 610: 600])
+        let desk = JumpBackTests.Desk()
+        let outcome = JumpBack.perform(location: location, project: target.project,
+                                       locate: HostLocator(processes: tree, application: { Self.apps[$0] }).locate,
+                                       activate: desk.activate, copy: desk.copy)
+        #expect(outcome == .copied)
+        #expect(desk.activated.isEmpty, "B's editor is not brought forward")
+        #expect(desk.clipboard == "\(SyntheticCodex.cwd)\n\(uuid(901))")
+        #expect(engine.snapshot.handled.map(\.handledBy) == [.openedCard])
+    }
+
+    /// An old session in the folder whose last write predates every CLI running there has ended: it does not
+    /// keep A's own Terminal process from being used.
+    @Test func aSessionOlderThanEveryRunningProcessDoesNotCount() throws {
+        let codex = try SyntheticCodex()
+        try otherRollout(codex, id: 902, start: -73 * 3600, events: [("task_complete", -72 * 3600)])
+        try setRolloutModified(codex, id: 902, syntheticBase.addingTimeInterval(-72 * 3600))
+        let clock = SharedClock(syntheticBase)
+        let (engine, _) = makeEngine([codex.probe(clock)])
+        let id = try completeCodexTurn(codex, engine, clock)
+        let location = try #require(engine.openCard(id: id, now: clock.now)?.location)
+        #expect(location.otherSessionsInFolder.isEmpty)
+        let tree = JumpBackTests.ProcessTree(alive: [4242], records: codex.processes.records, parents: [4242: 200, 200: 100])
+        #expect(HostLocator(processes: tree, application: { Self.apps[$0] }).locate(location)?.name == "Terminal")
+    }
+
+    @Test func theFolderSessionsComeOnlyFromTheCodexSourceAndItsFolder() throws {
+        let codex = try SyntheticCodex()
+        let probe = codex.probe(SharedClock(syntheticBase))
+        #expect(probe.sessions(.codex, inFolder: SyntheticCodex.cwd).keys.sorted() == [sessionKey(runtime: .codex, sessionID: uuid(901))])
+        #expect(probe.sessions(.claudeCode, inFolder: SyntheticCodex.cwd).isEmpty)
+        #expect(probe.sessions(.codex, inFolder: "/work/elsewhere").isEmpty, "no codex runs there")
+        codex.processes.records.removeAll()
+        #expect(probe.sessions(.codex, inFolder: SyntheticCodex.cwd).isEmpty, "no codex runs in the folder")
+    }
+
     /// A's CLI still runs; B starts later in the same folder from an editor, with its own process and rollout.
     @Test func anotherSessionWithItsOwnProcessDoesNotHideTheHost() throws {
         let codex = try SyntheticCodex()

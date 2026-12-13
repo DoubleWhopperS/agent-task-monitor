@@ -467,11 +467,15 @@ public final class MonitorEngine {
         return nil
     }
 
+    /// A session's place, with the other sessions in its folder: those of the last poll, and those the
+    /// sources still keep beyond their read window that a running process could host.
     private func location(of key: String, _ runtime: Runtime) -> SessionLocation? {
         guard var location = locations[key] ?? probes?.locate(runtime, sessionKey: key) else { return nil }
         if let cwd = location.cwd {
-            location.otherSessionsInFolder = (folderSessions[Self.folderKey(runtime, cwd)] ?? [:])
-                .filter { $0.key != key }.map(\.value).sorted()
+            var others = folderSessions[Self.folderKey(runtime, cwd)] ?? [:]
+            others.merge(probes?.sessions(runtime, inFolder: cwd) ?? [:]) { max($0, $1) }
+            others[key] = nil
+            location.otherSessionsInFolder = others.values.sorted()
         }
         return location
     }

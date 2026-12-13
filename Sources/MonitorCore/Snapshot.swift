@@ -86,6 +86,13 @@ public final class ProbeSet {
         probes.flatMap { $0.observe() }
     }
 
+    /// Sessions of `runtime` in folder `cwd` that a running process could still host, from every source.
+    public func sessions(_ runtime: Runtime, inFolder cwd: String) -> [String: Date] {
+        probes.reduce(into: [:]) { all, probe in
+            all.merge(probe.sessions(runtime, inFolder: cwd)) { max($0, $1) }
+        }
+    }
+
     /// Where a session is, from the first source of its runtime that knows it.
     public func locate(_ runtime: Runtime, sessionKey: String) -> SessionLocation? {
         for probe in probes {

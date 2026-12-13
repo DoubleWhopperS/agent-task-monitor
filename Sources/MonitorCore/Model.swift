@@ -130,8 +130,13 @@ public protocol SessionProbe: AnyObject {
     /// sessions `observe` returns (e.g. beyond the read window). nil when the source cannot say, and for
     /// another runtime's sessions.
     func locate(_ runtime: Runtime, sessionKey: String) -> SessionLocation?
+    /// The latest activity (by session key) of every session of `runtime` in folder `cwd` that a process
+    /// running now could still host, including sessions `observe` no longer returns (beyond the read window).
+    /// Empty when the source keeps no such sessions (e.g. a registry whose files go when the process exits).
+    func sessions(_ runtime: Runtime, inFolder cwd: String) -> [String: Date]
 }
 
 extension SessionProbe {
     public func locate(_ runtime: Runtime, sessionKey: String) -> SessionLocation? { nil }
+    public func sessions(_ runtime: Runtime, inFolder cwd: String) -> [String: Date] { [:] }
 }

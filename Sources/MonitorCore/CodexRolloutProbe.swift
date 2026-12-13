@@ -35,6 +35,9 @@ public final class CodexRolloutProbe: SessionProbe {
     private let processes: ProcessInspecting
     private let now: () -> Date
     private var cache: [String: Cached] = [:]
+    /// `session_meta` lines of rollouts read for a click (`locate`, `sessions(inFolder:)`); a rollout's first
+    /// line never changes.
+    private var firstLines: [String: Summary] = [:]
 
     /// Event types that mean the agent is blocked on the user.
     static let waitingEventTypes: Set<String> = [
@@ -111,13 +114,48 @@ public final class CodexRolloutProbe: SessionProbe {
         for file in rolloutFiles() {
             let name = file.deletingPathExtension().lastPathComponent
             guard name.count > 36, sessionKey(runtime: .codex, sessionID: String(name.suffix(36))) == key,
-                  let summary = cache[file.path]?.summary ?? Self.meta(of: file), let id = summary.id,
+                  let summary = known(file), let id = summary.id,
                   sessionKey(runtime: .codex, sessionID: id) == key else { continue }
             let modified = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
             let activity = [summary.startedAt, summary.lastLifecycleAt, summary.lastUserInputAt, modified].compactMap { $0 }.max()
             return SessionLocation(runtime: .codex, sessionID: id, cwd: summary.cwd, pid: nil, lastActivityAt: activity)
         }
         return nil
+    }
+
+    /// Every Codex session in folder `cwd` whose rollout was written to after the oldest `codex` process now
+    /// running there started: those processes may host it, wherever it is relative to the read window (an
+    /// idle session's rollout can be days old while its CLI still runs). Used for a click, so that a card is
+    /// matched to a process only when the folder's other sessions are known. Only the first line of
+    /// rollouts in that time span is read (and kept); none when no `codex` runs in the folder.
+    public func sessions(_ runtime: Runtime, inFolder cwd: String) -> [String: Date] {
+        guard runtime == .codex else { return [:] }
+        let folder = canonicalPath(cwd)
+        let name = URL(fileURLWithPath: cwd).lastPathComponent
+        let running = processes.processes(matching: { $0 == "codex" || $0.hasPrefix("codex-") })
+            .filter { $0.cwd.map(canonicalPath) == folder }
+        guard !running.isEmpty else { return [:] }
+        // A process without a start time could host any session.
+        let since = running.map { $0.startedAt ?? .distantPast }.min()!.addingTimeInterval(-1)
+        var found: [String: Date] = [:]
+        for file in rolloutFiles() {
+            guard let modified = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date,
+                  modified >= since, let summary = known(file), let id = summary.id, !summary.isSubagent,
+                  let sessionCWD = summary.cwd,
+                  sessionCWD == cwd || (URL(fileURLWithPath: sessionCWD).lastPathComponent == name && canonicalPath(sessionCWD) == folder)
+            else { continue }
+            found[sessionKey(runtime: .codex, sessionID: id)] =
+                [summary.startedAt, summary.lastLifecycleAt, summary.lastUserInputAt, modified].compactMap { $0 }.max()
+        }
+        return found
+    }
+
+    /// What the probe knows of a rollout: the poll's summary, otherwise its first line (read once).
+    private func known(_ file: URL) -> Summary? {
+        if let summary = cache[file.path]?.summary ?? firstLines[file.path] { return summary }
+        let summary = Self.meta(of: file)
+        firstLines[file.path] = summary
+        return summary
     }
 
     /// The `session_meta` (first) line of a rollout.
