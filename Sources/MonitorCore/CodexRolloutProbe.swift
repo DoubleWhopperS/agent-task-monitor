@@ -131,19 +131,21 @@ public final class CodexRolloutProbe: SessionProbe {
     public func sessions(_ runtime: Runtime, inFolder cwd: String) -> [String: Date] {
         guard runtime == .codex else { return [:] }
         let folder = canonicalPath(cwd)
-        let name = URL(fileURLWithPath: cwd).lastPathComponent
         let running = processes.processes(matching: { $0 == "codex" || $0.hasPrefix("codex-") })
             .filter { $0.cwd.map(canonicalPath) == folder }
         guard !running.isEmpty else { return [:] }
         // A process without a start time could host any session.
         let since = running.map { $0.startedAt ?? .distantPast }.min()!.addingTimeInterval(-1)
         var found: [String: Date] = [:]
+        // The same folder can be recorded under another path (a symbolic link, `/var` for `/private/var`):
+        // every recorded path is resolved, once per distinct path.
+        var resolved: [String: String] = [:]
         for file in rolloutFiles() {
             guard let modified = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date,
                   modified >= since, let summary = known(file), let id = summary.id, !summary.isSubagent,
-                  let sessionCWD = summary.cwd,
-                  sessionCWD == cwd || (URL(fileURLWithPath: sessionCWD).lastPathComponent == name && canonicalPath(sessionCWD) == folder)
-            else { continue }
+                  let sessionCWD = summary.cwd else { continue }
+            if resolved[sessionCWD] == nil { resolved[sessionCWD] = canonicalPath(sessionCWD) }
+            guard resolved[sessionCWD] == folder else { continue }
             found[sessionKey(runtime: .codex, sessionID: id)] =
                 [summary.startedAt, summary.lastLifecycleAt, summary.lastUserInputAt, modified].compactMap { $0 }.max()
         }

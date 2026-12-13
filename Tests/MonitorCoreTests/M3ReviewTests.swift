@@ -204,12 +204,13 @@ import Testing
     }
 
     /// Writes another session's rollout in `codex`'s folder: `session_meta` at `start`, then `events`.
-    private func otherRollout(_ codex: SyntheticCodex, id: Int, start: TimeInterval, events: [(String, TimeInterval)]) throws {
+    private func otherRollout(_ codex: SyntheticCodex, id: Int, start: TimeInterval, events: [(String, TimeInterval)],
+                              cwd: String = SyntheticCodex.cwd) throws {
         let line = { (seconds: TimeInterval, type: String, payload: String) in
             "{\"timestamp\":\"\(SyntheticCodex.stamp(seconds))\",\"type\":\"\(type)\",\"payload\":\(payload)}\n"
         }
         var text = line(start, "session_meta", "{\"id\":\"\(uuid(id))\",\"timestamp\":\"\(SyntheticCodex.stamp(start))\","
-                        + "\"cwd\":\"\(SyntheticCodex.cwd)\",\"originator\":\"codex_cli_rs\",\"source\":\"cli\"}")
+                        + "\"cwd\":\"\(cwd)\",\"originator\":\"codex_cli_rs\",\"source\":\"cli\"}")
         for (type, seconds) in events { text += line(seconds, "event_msg", "{\"type\":\"\(type)\"}") }
         try Data(text.utf8).write(to: codex.root.appendingPathComponent("2026/01/15/rollout-2026-01-15T09-58-00-\(uuid(id)).jsonl"))
     }
@@ -284,6 +285,75 @@ import Testing
         #expect(desk.activated.isEmpty, "B's editor is not brought forward")
         #expect(desk.clipboard == "\(SyntheticCodex.cwd)\n\(uuid(901))")
         #expect(engine.snapshot.handled.map(\.handledBy) == [.openedCard])
+    }
+
+    /// B (editor, started first) recorded the folder through a symbolic link with another name; A (Terminal)
+    /// recorded the real path, completes, then its CLI exits. B's rollout is inside or past the read window.
+    @Test(arguments: [(false, 47.0), (true, 47.0), (false, 49.0), (true, 49.0)])
+    func aFolderOpenedThroughADifferentlyNamedLinkIsTheSameFolder(restart: Bool, idleHours: Double) throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("atm-link-\(UUID().uuidString)")
+        let real = base.appendingPathComponent("project")
+        let link = base.appendingPathComponent("shortcut")
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        let codex = try SyntheticCodex(cwd: real.path)
+        let hours = { (h: Double) in syntheticBase.addingTimeInterval(-h * 3600) }
+        // The kernel reports a process's resolved working directory.
+        codex.processes.records.append(ProcessRecord(pid: 5000, name: "codex", cwd: canonicalPath(real.path),
+                                                     startedAt: hours(idleHours + 1)))
+        try otherRollout(codex, id: 902, start: -(idleHours + 0.9) * 3600,
+                         events: [("task_started", -(idleHours + 0.8) * 3600), ("task_complete", -idleHours * 3600)],
+                         cwd: link.path)
+        try setRolloutModified(codex, id: 902, hours(idleHours))
+        let clock = SharedClock(syntheticBase)
+        let store = temporaryStore()
+        var engine = MonitorEngine(probes: ProbeSet(probes: [codex.probe(clock)]), store: store)
+        let id = try completeCodexTurn(codex, engine, clock)
+        codex.processes.records.removeAll { $0.pid == 4242 }
+        clock.now = syntheticBase.addingTimeInterval(40)
+        if restart { engine = MonitorEngine(probes: ProbeSet(probes: [codex.probe(clock)]), store: store) }
+        engine.poll(now: clock.now)
+        let target = try #require(engine.openCard(id: id, now: clock.now))
+        let location = try #require(target.location)
+        #expect(location.otherSessionsInFolder == [hours(idleHours)], "B, recorded through the link")
+        let tree = JumpBackTests.ProcessTree(alive: [5000], records: codex.processes.records, parents: [5000: 610, 610: 600])
+        let desk = JumpBackTests.Desk()
+        let outcome = JumpBack.perform(location: location, project: target.project,
+                                       locate: HostLocator(processes: tree, application: { Self.apps[$0] }).locate,
+                                       activate: desk.activate, copy: desk.copy)
+        #expect(outcome == .copied)
+        #expect(desk.activated.isEmpty, "B's editor is not brought forward")
+        #expect(desk.clipboard == "\(real.path)\n\(uuid(901))")
+        #expect(engine.snapshot.handled.map(\.handledBy) == [.openedCard])
+    }
+
+    /// Claude Code sessions come only from the poll: B was opened through a link with another name, A's
+    /// recorded process is gone from the process table (its registry file not yet removed).
+    @Test func thePollGroupsSessionsByTheResolvedFolder() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("atm-link-\(UUID().uuidString)")
+        let real = base.appendingPathComponent("project")
+        let link = base.appendingPathComponent("shortcut")
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        let observe = { (id: String, cwd: String, pid: Int32, state: SessionState, start: Date, status: Date) in
+            SessionObservation(runtime: .claudeCode, entry: .cli, entryRaw: "cli", sessionID: id, cwd: cwd, state: state,
+                               rawStatus: state.rawValue, processAlive: true, startedAt: nil, statusUpdatedAt: status,
+                               lastUserInputAt: nil, parentSessionID: nil, isSubagent: false, turnStartedAt: start, pid: pid)
+        }
+        var clock = TestClock()
+        let (engine, _) = makeEngine()
+        let start = clock.now
+        let b = observe("b", link.path, 310, .running, start, start)
+        engine.feed([observe("a", real.path, 300, .running, start, start), b], at: clock)
+        clock.advance(12)
+        engine.feed([observe("a", real.path, 300, .completed, start, clock.now), b], at: clock)
+        let id = try #require(engine.snapshot.attention.first?.id)
+        let location = try #require(engine.openCard(id: id, now: clock.now)?.location)
+        #expect(location.otherSessionsInFolder.count == 1, "B, opened through the link")
+        let tree = JumpBackTests.ProcessTree(alive: [310], records: [ProcessRecord(pid: 310, name: "claude", cwd: canonicalPath(real.path))],
+                                             parents: [310: 610, 610: 600])
+        #expect(HostLocator(processes: tree, application: { Self.apps[$0] }).locate(location) == nil,
+                "the only claude left is B's: not A's host")
     }
 
     /// An old session in the folder whose last write predates every CLI running there has ended: it does not

@@ -29,15 +29,16 @@ struct SyntheticCodex {
     let file: URL
     let processes: SwitchableProcesses
 
-    init(id: Int = 901) throws {
+    /// `cwd`: the session's working directory (default `SyntheticCodex.cwd`), also its process's.
+    init(id: Int = 901, cwd: String = SyntheticCodex.cwd) throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("atm-codex-\(UUID().uuidString)")
         let day = root.appendingPathComponent("2026/01/15")
         try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
         file = day.appendingPathComponent("rollout-2026-01-15T10-00-00-\(uuid(id)).jsonl")
         try Data().write(to: file)
-        processes = SwitchableProcesses([ProcessRecord(pid: 4242, name: "codex", cwd: Self.cwd, startedAt: syntheticBase.addingTimeInterval(-60))])
+        processes = SwitchableProcesses([ProcessRecord(pid: 4242, name: "codex", cwd: cwd, startedAt: syntheticBase.addingTimeInterval(-60))])
         try write("session_meta", at: 0,
-                  payload: "{\"id\":\"\(uuid(id))\",\"timestamp\":\"\(Self.stamp(0))\",\"cwd\":\"\(Self.cwd)\",\"originator\":\"codex_cli_rs\",\"source\":\"cli\"}")
+                  payload: "{\"id\":\"\(uuid(id))\",\"timestamp\":\"\(Self.stamp(0))\",\"cwd\":\"\(cwd)\",\"originator\":\"codex_cli_rs\",\"source\":\"cli\"}")
     }
 
     /// Appends an `event_msg` of `type` at `seconds` after `syntheticBase`.

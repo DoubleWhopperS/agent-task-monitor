@@ -209,6 +209,7 @@ public final class MonitorEngine {
         var seen = Set<String>()
         var located: [String: SessionLocation] = [:]
         var inFolders: [String: [String: Date]] = [:]
+        var resolved: [String: String] = [:] // recorded working directory → resolved path, once per poll
         var running: [RunningItem] = []
         var subagents: [String: Int] = [:]
         // Two polls less than 10 s apart cannot hide a turn of 10 s or more between them. After a longer
@@ -241,7 +242,8 @@ public final class MonitorEngine {
                 located[key] = SessionLocation(runtime: session.runtime, sessionID: session.sessionID, cwd: session.cwd,
                                                pid: session.pid, lastActivityAt: lastActivity)
                 if let cwd = session.cwd, session.processAlive != false, let lastActivity {
-                    inFolders[Self.folderKey(session.runtime, cwd), default: [:]][key] = lastActivity
+                    if resolved[cwd] == nil { resolved[cwd] = canonicalPath(cwd) }
+                    inFolders[Self.folderKey(session.runtime, resolved[cwd]!), default: [:]][key] = lastActivity
                 }
                 let level = SupportLevel.of(runtime: session.runtime, entry: session.entry)
                 let previous = tracked[key]
@@ -472,7 +474,7 @@ public final class MonitorEngine {
     private func location(of key: String, _ runtime: Runtime) -> SessionLocation? {
         guard var location = locations[key] ?? probes?.locate(runtime, sessionKey: key) else { return nil }
         if let cwd = location.cwd {
-            var others = folderSessions[Self.folderKey(runtime, cwd)] ?? [:]
+            var others = folderSessions[Self.folderKey(runtime, canonicalPath(cwd))] ?? [:]
             others.merge(probes?.sessions(runtime, inFolder: cwd) ?? [:]) { max($0, $1) }
             others[key] = nil
             location.otherSessionsInFolder = others.values.sorted()
@@ -480,8 +482,10 @@ public final class MonitorEngine {
         return location
     }
 
-    private static func folderKey(_ runtime: Runtime, _ cwd: String) -> String {
-        stableKey("folder", runtime.rawValue, cwd)
+    /// Key of a runtime's sessions in one folder, by its resolved path (`canonicalPath`): a folder opened
+    /// through a symbolic link is the same folder.
+    private static func folderKey(_ runtime: Runtime, _ resolvedFolder: String) -> String {
+        stableKey("folder", runtime.rawValue, resolvedFolder)
     }
 
     /// The user handled an entry (「标记已处理」 or a click on the card).
