@@ -8,6 +8,12 @@ struct PanelView: View {
     @Bindable var model: AppModel
     /// Offscreen rendering: no scroll view, natural height.
     var rendering = false
+    /// The height while the bottom edge is being dragged.
+    @State private var dragHeight: Double?
+    /// Where a drag started: the panel's height and the pointer's height on the screen.
+    @State private var dragStart: (height: Double, pointerY: Double)?
+    /// The panel's laid-out height, the starting point of a first drag.
+    @State private var shownHeight: Double = Preferences.panelMinHeight
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -16,10 +22,45 @@ struct PanelView: View {
             case .status: RuntimeStatusPage(runtimes: model.snapshot.runtimes) { model.page = .tasks }
             case .settings: SettingsPage(model: model)
             }
+            if !rendering { ResizeHandle(gesture: resize) }
         }
         .frame(width: 380, alignment: .top)
-        .frame(minHeight: rendering ? nil : 420, maxHeight: rendering ? nil : 600, alignment: .top)
+        .frame(minHeight: rendering ? nil : fixedHeight ?? Preferences.panelMinHeight,
+               maxHeight: rendering ? nil : fixedHeight ?? 600, alignment: .top)
+        .background(GeometryReader { proxy in
+            Color.clear
+                .onAppear { shownHeight = proxy.size.height }
+                .onChange(of: proxy.size.height) { _, height in shownHeight = height }
+        })
         .background(Palette.background)
+    }
+
+    /// The height being dragged, else the one the user set last (kept on the screen); nil: the default range.
+    private var fixedHeight: Double? {
+        if let dragHeight { return dragHeight }
+        return model.preferences.panelHeight.map { Preferences.clampedPanelHeight($0, maxHeight: model.panelMaxHeight) }
+    }
+
+    /// Dragging the bottom edge. The pointer is read in screen coordinates, which do not move while the panel
+    /// grows below its fixed top; the height is saved when the drag ends.
+    private var resize: some Gesture {
+        DragGesture(minimumDistance: 1)
+            .onChanged { _ in
+                let pointerY = NSEvent.mouseLocation.y
+                if dragStart == nil {
+                    dragStart = (fixedHeight ?? shownHeight, pointerY)
+                    model.onPanelResizing?(true)
+                }
+                guard let start = dragStart else { return }
+                dragHeight = Preferences.clampedPanelHeight(start.height + start.pointerY - pointerY,
+                                                            maxHeight: model.panelMaxHeight)
+            }
+            .onEnded { _ in
+                if let dragHeight { model.update { $0.panelHeight = dragHeight } }
+                dragHeight = nil
+                dragStart = nil
+                model.onPanelResizing?(false)
+            }
     }
 
     private var tasks: some View {
@@ -281,6 +322,23 @@ struct EmptyRow: View {
 
     var body: some View {
         Text(text).font(.system(size: 12)).foregroundStyle(.secondary).padding(.vertical, 4)
+    }
+}
+
+/// The panel's bottom edge: a grip to drag up or down to change the panel's height.
+struct ResizeHandle<Drag: Gesture>: View {
+    let gesture: Drag
+
+    var body: some View {
+        Capsule().fill(Color.secondary.opacity(0.4)).frame(width: 36, height: 4)
+            .frame(maxWidth: .infinity).frame(height: 12)
+            .contentShape(Rectangle())
+            .onHover { inside in
+                if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
+            }
+            .gesture(gesture)
+            .accessibilityElement()
+            .accessibilityLabel("拖动调整面板高度")
     }
 }
 

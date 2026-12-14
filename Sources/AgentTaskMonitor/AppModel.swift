@@ -18,12 +18,16 @@ final class AppModel {
     private(set) var loginItemError: String?
     /// One line about the last card click, shown at the bottom of the panel.
     private(set) var notice: String?
+    /// The tallest the panel may be: the room below the menu bar on the panel's screen, set when it opens.
+    var panelMaxHeight: Double = 800
 
     @ObservationIgnored private let runner: EngineRunner?
     @ObservationIgnored private let loginItems: LoginItemControlling
     @ObservationIgnored var onSnapshot: ((MonitorSnapshot) -> Void)?
     /// Called right before a card click brings the session's app forward, so the panel stays open.
     @ObservationIgnored var onHandOff: (() -> Void)?
+    /// Called when a drag on the panel's bottom edge starts (true) and ends (false).
+    @ObservationIgnored var onPanelResizing: ((Bool) -> Void)?
 
     /// Live model fed by `runner`.
     init(runner: EngineRunner, loginItems: LoginItemControlling) {
