@@ -54,16 +54,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 /// The menu bar item and its popover panel.
+///
+/// The panel closes on a click anywhere outside it (other apps' windows, the desktop, other menu bar items),
+/// on Escape and when the app stops being active; `PanelDismissal` decides. `NSApp.activate()` only asks the
+/// system to activate the app (macOS 14), so a transient popover could miss clicks in other apps: clicks are
+/// watched with event monitors instead, mouse-down only, which needs no Accessibility or Input Monitoring access.
 @MainActor
-final class StatusItemController: NSObject {
+final class StatusItemController: NSObject, NSPopoverDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = NSPopover()
     private let model: AppModel
+    /// Event monitors and the resign-active observer, while the panel is shown.
+    private var monitors: [Any] = []
+    private var resignObserver: NSObjectProtocol?
 
     init(model: AppModel) {
         self.model = model
         super.init()
-        popover.behavior = .transient
+        popover.behavior = .applicationDefined
+        popover.delegate = self
         popover.contentViewController = NSHostingController(rootView: PanelView(model: model))
         item.button?.target = self
         item.button?.action = #selector(toggle)
@@ -81,15 +90,62 @@ final class StatusItemController: NSObject {
         guard let button = item.button, !popover.isShown else { return }
         model.panelOpened()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        watch()
         NSApp.activate()
     }
 
     @objc private func toggle() {
-        if popover.isShown {
-            popover.performClose(nil)
-        } else {
-            open()
+        handle(.statusItemPressed)
+    }
+
+    private func handle(_ event: PanelDismissal.Event) {
+        let action = PanelDismissal.action(for: event, isShown: popover.isShown,
+                                           panel: popover.contentViewController?.view.window?.frame,
+                                           statusItem: item.button?.window?.frame)
+        switch action {
+        case .open: open()
+        case .close: popover.performClose(nil)
+        case .none: break
         }
+    }
+
+    /// Mouse-down in other apps (global) and in this one (local), Escape, and the app resigning active.
+    private func watch() {
+        guard monitors.isEmpty else { return }
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: clicks, handler: { [weak self] _ in
+            MainActor.assumeIsolated { self?.handle(.mouseDown(NSEvent.mouseLocation)) }
+        }) {
+            monitors.append(global)
+        }
+        if let local = NSEvent.addLocalMonitorForEvents(matching: clicks.union(.keyDown), handler: { [weak self] event in
+            MainActor.assumeIsolated {
+                if event.type == .keyDown {
+                    guard event.keyCode == 53 else { return } // Escape
+                    self?.handle(.escape)
+                } else {
+                    self?.handle(.mouseDown(NSEvent.mouseLocation))
+                }
+            }
+            return event
+        }) {
+            monitors.append(local)
+        }
+        resignObserver = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification,
+                                                                object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handle(.appResignedActive) }
+        }
+    }
+
+    private func stopWatching() {
+        monitors.forEach(NSEvent.removeMonitor)
+        monitors.removeAll()
+        if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
+        resignObserver = nil
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        stopWatching()
     }
 }
 
