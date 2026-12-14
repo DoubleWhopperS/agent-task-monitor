@@ -1,0 +1,6 @@
+{"timestamp":"2026-01-15T10:00:00.000Z","type":"session_meta","payload":{"id":"00000000-0000-4000-8000-000000000201","timestamp":"2026-01-15T10:00:00.000Z","cwd":"/work/demo-api","originator":"codex_cli_rs","cli_version":"0.0.0","source":"cli","base_instructions":{"text":"synthetic instructions"}}}
+{"timestamp":"2026-01-15T10:00:04.000Z","type":"event_msg","payload":{"type":"user_message","message":"synthetic prompt"}}
+{"timestamp":"2026-01-15T10:00:05.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}
+{"timestamp":"2026-01-15T10:00:08.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"synthetic reply"}]}}
+{"timestamp":"2026-01-15T10:00:09.000Z","type":"event_msg","payload":{"type":"token_count","turn_id":"turn-1"}}
+{"timestamp":"2026-01-15T10:00:12.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","duration_ms":7000}}
