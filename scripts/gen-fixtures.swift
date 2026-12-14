@@ -30,7 +30,8 @@ try! fm.createDirectory(at: root, withIntermediateDirectories: true)
 
 let base: Int64 = 1_768_471_200_000 // 2026-01-15T10:00:00Z in milliseconds
 
-func claude(pid: Int, id: String, cwd: String, entrypoint: String, status: String?, startedOffset: Int64, statusOffset: Int64) -> String {
+func claude(pid: Int, id: String, cwd: String, entrypoint: String, status: String?, startedOffset: Int64, statusOffset: Int64,
+            name: String = "synthetic session name", nameSource: String? = "derived", hostSessionId: String? = nil) -> String {
     var fields = [
         "\"pid\":\(pid)",
         "\"sessionId\":\"\(id)\"",
@@ -40,9 +41,11 @@ func claude(pid: Int, id: String, cwd: String, entrypoint: String, status: Strin
         "\"version\":\"0.0.0\"",
         "\"kind\":\"interactive\"",
         "\"entrypoint\":\"\(entrypoint)\"",
-        "\"name\":\"synthetic session name\"",
+        "\"name\":\"\(name)\"",
         "\"updatedAt\":\(base + statusOffset)",
     ]
+    if let nameSource { fields.append("\"nameSource\":\"\(nameSource)\"") }
+    if let hostSessionId { fields.append("\"hostSessionId\":\"\(hostSessionId)\"") }
     if let status {
         fields.append("\"status\":\"\(status)\"")
         fields.append("\"statusUpdatedAt\":\(base + statusOffset)")
@@ -50,14 +53,17 @@ func claude(pid: Int, id: String, cwd: String, entrypoint: String, status: Strin
     return "{" + fields.joined(separator: ",") + "}\n"
 }
 
-// pid 1001: terminal session in the middle of a turn
-write("claude/sessions/1001.json", claude(pid: 1001, id: "00000000-0000-4000-8000-000000000101", cwd: "/work/demo-api", entrypoint: "cli", status: "busy", startedOffset: 0, statusOffset: 30_000))
+// pid 1001: terminal session in the middle of a turn, renamed by the user
+write("claude/sessions/1001.json", claude(pid: 1001, id: "00000000-0000-4000-8000-000000000101", cwd: "/work/demo-api", entrypoint: "cli", status: "busy", startedOffset: 0, statusOffset: 30_000,
+                                          name: "Synthetic terminal title", nameSource: "user"))
 // pid 1002: terminal session that has not run a turn yet (status written right after start)
 write("claude/sessions/1002.json", claude(pid: 1002, id: "00000000-0000-4000-8000-000000000102", cwd: "/work/demo-web", entrypoint: "cli", status: "idle", startedOffset: 0, statusOffset: 500))
-// pid 1003: desktop session that finished a turn
-write("claude/sessions/1003.json", claude(pid: 1003, id: "00000000-0000-4000-8000-000000000103", cwd: "/work/demo-api", entrypoint: "claude-desktop", status: "idle", startedOffset: 0, statusOffset: 60_000))
-// pid 1004: terminal session waiting on a permission prompt
-write("claude/sessions/1004.json", claude(pid: 1004, id: "00000000-0000-4000-8000-000000000104", cwd: "/work/demo-web", entrypoint: "cli", status: "waiting", startedOffset: 0, statusOffset: 45_000))
+// pid 1003: desktop session that finished a turn (titled by the app, which records no name source)
+write("claude/sessions/1003.json", claude(pid: 1003, id: "00000000-0000-4000-8000-000000000103", cwd: "/work/demo-api", entrypoint: "claude-desktop", status: "idle", startedOffset: 0, statusOffset: 60_000,
+                                          name: "Synthetic desktop title", nameSource: nil, hostSessionId: "local_00000000-0000-4000-8000-000000000193"))
+// pid 1004: terminal session waiting on a permission prompt, with an empty name
+write("claude/sessions/1004.json", claude(pid: 1004, id: "00000000-0000-4000-8000-000000000104", cwd: "/work/demo-web", entrypoint: "cli", status: "waiting", startedOffset: 0, statusOffset: 45_000,
+                                          name: "", nameSource: nil))
 // pid 1005: platform-driven session whose process vanished mid-turn
 write("claude/sessions/1005.json", claude(pid: 1005, id: "00000000-0000-4000-8000-000000000105", cwd: "/work/demo-api", entrypoint: "sdk-cli", status: "busy", startedOffset: 0, statusOffset: 20_000))
 // pid 1006: terminal session whose process exited while idle
@@ -113,6 +119,12 @@ write(dir + "rollout-2026-01-15T10-04-00-00000000-0000-4000-8000-000000000205.js
 // A file that is not a rollout and a rollout with a corrupt first line
 write(dir + "notes.jsonl", "{\"type\":\"ignored\"}\n")
 write(dir + "rollout-2026-01-15T10-05-00-00000000-0000-4000-8000-000000000206.jsonl", "{not json\n")
+// Session titles (~/.codex/session_index.jsonl): the later line of an id wins; a line that does not parse is skipped
+write("codex/session_index.jsonl",
+      "{\"id\":\"00000000-0000-4000-8000-000000000201\",\"thread_name\":\"Synthetic first name\",\"updated_at\":\"2026-01-15T10:00:10.000Z\"}\n"
+      + "{\"id\":\"00000000-0000-4000-8000-000000000203\",\"thread_name\":\"Synthetic desktop thread\",\"updated_at\":\"2026-01-15T10:02:10.000Z\"}\n"
+      + "{not json\n"
+      + "{\"id\":\"00000000-0000-4000-8000-000000000201\",\"thread_name\":\"Synthetic renamed thread\",\"updated_at\":\"2026-01-15T10:03:00.000Z\"}\n")
 
 // MARK: - Antigravity conversation summaries (SQL text; tests build the databases from it)
 
@@ -121,9 +133,10 @@ CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEX
 
 """
 
-func row(_ id: String, status: String, source: String, modified: String, input: String?, workspace: String, parent: String = "", depth: Int = 0, killed: Int = 0) -> String {
+func row(_ id: String, status: String, source: String, modified: String, input: String?, workspace: String, parent: String = "", depth: Int = 0, killed: Int = 0,
+         title: String = "Synthetic title") -> String {
     let inputValue = input.map { "'\($0)'" } ?? "NULL"
-    return "INSERT INTO conversation_summaries VALUES ('\(id)', 'Synthetic title', 'Synthetic preview', 7, '\(modified)', '[\"file://\(workspace)\"]', '\(status)', '\(source)', 'default-cli-project', '', '\(parent)', \(depth), '', '', 0, \(killed), \(inputValue), 3, 'antigravity-cli', NULL, '');\n"
+    return "INSERT INTO conversation_summaries VALUES ('\(id)', '\(title)', 'Synthetic preview', 7, '\(modified)', '[\"file://\(workspace)\"]', '\(status)', '\(source)', 'default-cli-project', '', '\(parent)', \(depth), '', '', 0, \(killed), \(inputValue), 3, 'antigravity-cli', NULL, '');\n"
 }
 
 write("antigravity/cli/conversation_summaries.sql", schema
@@ -131,8 +144,8 @@ write("antigravity/cli/conversation_summaries.sql", schema
       + row("00000000-0000-4000-8000-000000000301", status: "CASCADE_RUN_STATUS_RUNNING", source: "", modified: "2026-01-15 18:00:30.123456+08:00", input: "2026-01-15 18:00:05.5+08:00", workspace: "/work/demo-api")
       // finished: last change after the last user input
       + row("00000000-0000-4000-8000-000000000302", status: "CASCADE_RUN_STATUS_IDLE", source: "", modified: "2026-01-15 18:01:40.000001+08:00", input: "2026-01-15 18:01:00+08:00", workspace: "/work/demo-web")
-      // idle, never ran after the input was recorded
-      + row("00000000-0000-4000-8000-000000000303", status: "CASCADE_RUN_STATUS_IDLE", source: "", modified: "2026-01-15 18:02:00+08:00", input: "2026-01-15 18:02:00+08:00", workspace: "/work/demo-web")
+      // idle, never ran after the input was recorded; no title yet
+      + row("00000000-0000-4000-8000-000000000303", status: "CASCADE_RUN_STATUS_IDLE", source: "", modified: "2026-01-15 18:02:00+08:00", input: "2026-01-15 18:02:00+08:00", workspace: "/work/demo-web", title: "")
       // killed
       + row("00000000-0000-4000-8000-000000000304", status: "CASCADE_RUN_STATUS_IDLE", source: "", modified: "2026-01-15 18:03:00+08:00", input: "2026-01-15 18:02:50+08:00", workspace: "/work/demo-api", killed: 1)
       // sub-agent of the running conversation

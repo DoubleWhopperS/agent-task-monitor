@@ -38,6 +38,9 @@ struct SettingsPage: View {
             }
             SwitchRow(title: "隐私模式", caption: "卡片只显示 runtime、项目名、状态和时长，适合投屏或录屏",
                       isOn: model.preferences.privacyMode) { on in model.update { $0.privacyMode = on } }
+            SwitchRow(title: "实验：打开 Claude 桌面端的对应会话",
+                      caption: "点 Claude 桌面端的卡片时，用 Claude 应用的会话链接打开那个会话；未经验证，可能新开一个会话。打不开时照常切到 Claude 应用",
+                      isOn: model.preferences.experimentalSessionLinks) { on in model.update { $0.experimentalSessionLinks = on } }
             SwitchRow(title: "开机自启", caption: loginCaption,
                       isOn: model.loginItem == .enabled || model.loginItem == .requiresApproval,
                       enabled: model.loginItem != .unavailable) { on in model.setLaunchAtLogin(on) }

@@ -19,7 +19,8 @@ import Testing
         #expect(sessions.session(uuid(202))?.state == .running)
         #expect(sessions.session(uuid(203))?.state == .aborted)
         #expect(sessions.session(uuid(205))?.state == .waiting)
-        #expect(sessions.session(uuid(203))?.processAlive == nil) // desktop threads: liveness unknown
+        // PLAN v3 C3: a desktop thread is alive while the desktop app runs; this table has no desktop app.
+        #expect(sessions.session(uuid(203))?.processAlive == false)
     }
 
     @Test func runningTurnWithoutProcessIsAborted() {
@@ -44,7 +45,7 @@ import Testing
     @Test func mapsSourcesAndSubagents() {
         let sessions = probe(Fixtures.root.appendingPathComponent("codex/sessions"), processes: live).observe()[0].sessions
         #expect(sessions.session(uuid(201))?.entry == .cli)
-        #expect(sessions.session(uuid(203))?.entry == .gui)
+        #expect(sessions.session(uuid(203))?.entry == .desktop) // `vscode` source, `Codex Desktop` originator
         #expect(sessions.session(uuid(205))?.entry == .hosted)
         let child = sessions.session(uuid(204))
         #expect(child?.isSubagent == true)

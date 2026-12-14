@@ -2,9 +2,11 @@ import CryptoKit
 import Foundation
 
 /// What the monitor does for sessions of one runtime entry. Taken from the M1 support matrix
-/// (`docs/support-matrix.md`); this is the only place that maps runtimes and entries to levels.
+/// (`docs/support-matrix.md`) and PLAN v3 C3; this is the only place that maps runtimes and entries to levels.
 public enum SupportLevel: String, Codable, Sendable {
-    /// Verified end to end (signals 3a, 3b, 3d and 3e within 5 s): enters 「等你处理」 and is notified.
+    /// Enters 「等你处理」 and is notified. The CLIs were verified end to end (signals 3a, 3b, 3d and 3e
+    /// within 5 s); the Claude and Codex desktop apps write the same records (PLAN v3 C3-A), their end-to-end
+    /// check is the user checklist.
     case full
     /// Shown while active, labelled 仅基础监测; never enters 「等你处理」 and is never notified.
     case basic
@@ -14,8 +16,8 @@ public enum SupportLevel: String, Codable, Sendable {
     public static func of(runtime: Runtime, entry: Entry) -> SupportLevel {
         if entry == .hosted { return .hosted }
         switch (runtime, entry) {
-        case (.claudeCode, .cli), (.codex, .cli): return .full
-        // Desktop entries were not verified in M1, Antigravity reached 仅基础监测 only.
+        case (.claudeCode, .cli), (.codex, .cli), (.claudeCode, .desktop), (.codex, .desktop): return .full
+        // Editor extensions were not checked; Antigravity reached 仅基础监测 only.
         default: return .basic
         }
     }
@@ -51,11 +53,11 @@ public struct RuntimeCapabilities: Sendable {
         switch runtime {
         case .claudeCode:
             return RuntimeCapabilities(waiting: .yes, firstTurnLengthReliable: true,
-                                       note: "终端（CLI）会话完整支持；桌面端未验证，按仅基础监测显示；按 Esc 中止的一轮显示为已完成",
+                                       note: "终端（CLI）和桌面端会话完整支持（桌面端端到端未验证）；IDE 插件按仅基础监测显示；按 Esc 中止的一轮显示为已完成",
                                        missingMeansClosed: true)
         case .codex:
             return RuntimeCapabilities(waiting: .no, firstTurnLengthReliable: true,
-                                       note: "终端（CLI）会话完整支持；桌面端未验证，按仅基础监测显示",
+                                       note: "终端（CLI）和桌面端会话完整支持（桌面端端到端未验证）；IDE 插件按仅基础监测显示",
                                        missingMeansClosed: false)
         case .antigravity:
             return RuntimeCapabilities(waiting: .unverified, firstTurnLengthReliable: false,
@@ -79,7 +81,8 @@ extension Entry {
     public var label: String {
         switch self {
         case .cli: return "CLI"
-        case .gui: return "桌面端"
+        case .desktop: return "桌面端"
+        case .gui: return "IDE"
         case .hosted: return "托管"
         case .unknown: return "未知入口"
         }

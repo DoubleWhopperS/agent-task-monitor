@@ -108,7 +108,7 @@ struct AttentionCardView: View {
                 Button("标记已处理", action: markHandled).buttonStyle(SmallButtonStyle())
             }
             Text(card.project).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-            CardText(title: card.title, summary: card.summary)
+            CardText(title: card.title, identity: card.identity, summary: card.summary)
             Text(card.statusText).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.reason(card.reason))
             if !card.subagentText.isEmpty {
                 Text(card.subagentText).font(.system(size: 12)).foregroundStyle(.secondary)
@@ -119,7 +119,7 @@ struct AttentionCardView: View {
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.reason(card.reason).opacity(0.45)))
         .contentShape(Rectangle())
         .onTapGesture(perform: open)
-        .help("点击回到这个会话所在的终端或编辑器，并移到「近期已处理」")
+        .help("点击回到这个会话所在的应用（终端、编辑器或桌面端），并移到「近期已处理」")
     }
 }
 
@@ -135,7 +135,7 @@ struct RunningCardView: View {
                 Spacer()
             }
             Text(card.project).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-            CardText(title: card.title, summary: card.summary)
+            CardText(title: card.title, identity: card.identity, summary: card.summary)
             Text(([card.runningText, card.lastActiveText] + (card.subagentText.isEmpty ? [] : [card.subagentText])).joined(separator: " · "))
                 .font(.system(size: 12)).foregroundStyle(.secondary)
         }
@@ -143,7 +143,7 @@ struct RunningCardView: View {
         .background(Palette.card, in: RoundedRectangle(cornerRadius: 8))
         .contentShape(Rectangle())
         .onTapGesture(perform: open)
-        .help("点击回到这个会话所在的终端或编辑器")
+        .help("点击回到这个会话所在的应用（终端、编辑器或桌面端）")
     }
 }
 
@@ -191,7 +191,7 @@ struct RuntimeStatusPage: View {
                 .padding(10)
                 .background(Palette.card, in: RoundedRectangle(cornerRadius: 8))
             }
-            Text("只读取各 runtime 自己的状态文件，不修改它们的配置，也不联网。")
+            Text("只读取各 runtime 自己的状态和会话标题，不读对话记录，不修改它们的配置，也不联网。")
                 .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .padding(14)
@@ -200,13 +200,16 @@ struct RuntimeStatusPage: View {
 
 // MARK: - Small parts
 
-/// A card's task title and latest step; nothing when both are empty (live data, privacy mode).
+/// A card's task title (or, without one, what tells it apart from its neighbours) and latest step; nothing
+/// when all are empty (privacy mode).
 struct CardText: View {
     let title: String
+    let identity: String
     let summary: String
 
     var body: some View {
         if !title.isEmpty { Text(title).font(.system(size: 12)).lineLimit(1) }
+        if !identity.isEmpty { Text(identity).font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit().lineLimit(1) }
         if !summary.isEmpty { Text(summary).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1) }
     }
 }

@@ -27,7 +27,7 @@ public final class Redactor {
     }
 }
 
-/// A session with everything identifying removed: no id, no path, no title.
+/// A session with everything identifying removed: no id, no path, no title (only its length).
 public struct RedactedSession: Codable, Equatable, Sendable {
     public var alias: String
     public var runtime: String
@@ -45,6 +45,8 @@ public struct RedactedSession: Codable, Equatable, Sendable {
     public var turnStartedAt: String?
     /// Length of the finished turn by data-source timestamps (turn start → completion); only for `completed`.
     public var turnSeconds: Double?
+    /// Characters in the session's title; nil without one. The title itself is never output.
+    public var titleLength: Int?
 }
 
 public struct SourceSummary: Codable, Equatable, Sendable {
@@ -141,7 +143,8 @@ public final class ProbeSet {
                     statusUpdatedAt: session.statusUpdatedAt.map(isoString),
                     lastUserInputAt: session.lastUserInputAt.map(isoString),
                     turnStartedAt: session.turnStartedAt.map(isoString),
-                    turnSeconds: turnSeconds(session)
+                    turnSeconds: turnSeconds(session),
+                    titleLength: session.title?.count
                 ))
             }
         }

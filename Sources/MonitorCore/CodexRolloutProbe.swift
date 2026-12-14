@@ -4,6 +4,8 @@ import Foundation
 ///
 /// Only lifecycle lines are decoded (`session_meta` and a handful of `event_msg` types).
 /// Message bodies are skipped and never stored. Files are read incrementally between polls.
+/// Session titles come from `session_index.jsonl` next to the sessions folder (`id` and `thread_name`; the
+/// last line of an id wins). `codex exec` runs and subthreads are not in it.
 public final class CodexRolloutProbe: SessionProbe {
     struct Summary: Equatable {
         var id: String?
@@ -31,6 +33,8 @@ public final class CodexRolloutProbe: SessionProbe {
     }
 
     public let root: URL
+    /// `session_index.jsonl`; read again only when its size or modification time changes.
+    public let index: URL
     public let maxAge: TimeInterval
     private let processes: ProcessInspecting
     private let now: () -> Date
@@ -38,6 +42,8 @@ public final class CodexRolloutProbe: SessionProbe {
     /// `session_meta` lines of rollouts read for a click (`locate`, `sessions(inFolder:)`); a rollout's first
     /// line never changes.
     private var firstLines: [String: Summary] = [:]
+    /// Titles by session id from `index`, with the size and modification time they were read at. Memory only.
+    private var titles: (size: UInt64, modified: Date, byID: [String: String])?
 
     /// Event types that mean the agent is blocked on the user.
     static let waitingEventTypes: Set<String> = [
@@ -46,13 +52,16 @@ public final class CodexRolloutProbe: SessionProbe {
     ]
     static let lifecycleTypes: Set<String> = ["task_started", "task_complete", "turn_aborted"]
 
+    /// - Parameter index: defaults to `session_index.jsonl` in the folder that holds `root`.
     public init(
         root: URL = DefaultRoots.codexSessions,
+        index: URL? = nil,
         maxAge: TimeInterval = 48 * 3600,
         processes: ProcessInspecting = LiveProcessTable(),
         now: @escaping () -> Date = Date.init
     ) {
         self.root = root
+        self.index = index ?? root.deletingLastPathComponent().appendingPathComponent("session_index.jsonl")
         self.maxAge = maxAge
         self.processes = processes
         self.now = now
@@ -69,6 +78,9 @@ public final class CodexRolloutProbe: SessionProbe {
         var unreadable = 0
         var seen = 0
         let codexProcesses = processes.processes(matching: { $0 == "codex" || $0.hasPrefix("codex-") })
+        // The desktop app hosts all its sessions in one process: they are alive while the app runs.
+        let desktopRunning = !processes.processes(matching: HostLocator.desktopAppNames(.codex)).isEmpty
+        let titles = readTitles()
         let files = rolloutFiles()
         let present = Set(files.map(\.path))
         cache = cache.filter { present.contains($0.key) }
@@ -82,7 +94,12 @@ public final class CodexRolloutProbe: SessionProbe {
                 continue
             }
             let entry = Self.entry(source: summary.sourceRaw, originator: summary.originator)
-            let alive: Bool? = (entry == .gui) ? nil : summary.cwd.map { Self.hasOwner(summary, cwd: $0, among: codexProcesses) }
+            let alive: Bool?
+            switch entry {
+            case .desktop: alive = desktopRunning
+            case .gui: alive = nil
+            default: alive = summary.cwd.map { Self.hasOwner(summary, cwd: $0, among: codexProcesses) }
+            }
             sessions.append(SessionObservation(
                 runtime: .codex,
                 entry: entry,
@@ -98,7 +115,8 @@ public final class CodexRolloutProbe: SessionProbe {
                 parentSessionID: summary.parentID,
                 isSubagent: summary.isSubagent,
                 turnStartedAt: summary.turnStartedAt,
-                turnEndedAt: ["task_complete", "turn_aborted"].contains(summary.lastLifecycle ?? "") ? summary.lastLifecycleAt : nil
+                turnEndedAt: ["task_complete", "turn_aborted"].contains(summary.lastLifecycle ?? "") ? summary.lastLifecycleAt : nil,
+                title: titles[id]
             ))
         }
         let status: SourceStatus = (seen > 0 && unreadable == seen) ? .readLimited("rollout format not recognised") : .ok
@@ -118,7 +136,8 @@ public final class CodexRolloutProbe: SessionProbe {
                   sessionKey(runtime: .codex, sessionID: id) == key else { continue }
             let modified = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
             let activity = [summary.startedAt, summary.lastLifecycleAt, summary.lastUserInputAt, modified].compactMap { $0 }.max()
-            return SessionLocation(runtime: .codex, sessionID: id, cwd: summary.cwd, pid: nil, lastActivityAt: activity)
+            return SessionLocation(runtime: .codex, sessionID: id, cwd: summary.cwd, pid: nil, lastActivityAt: activity,
+                                   entry: Self.entry(source: summary.sourceRaw, originator: summary.originator))
         }
         return nil
     }
@@ -150,6 +169,35 @@ public final class CodexRolloutProbe: SessionProbe {
                 [summary.startedAt, summary.lastLifecycleAt, summary.lastUserInputAt, modified].compactMap { $0 }.max()
         }
         return found
+    }
+
+    /// Titles by session id. A missing or unreadable index gives none; a line that does not parse is skipped.
+    private func readTitles() -> [String: String] {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: index.path),
+              let size = (attributes[.size] as? NSNumber)?.uint64Value,
+              let modified = attributes[.modificationDate] as? Date else {
+            titles = nil
+            return [:]
+        }
+        if let titles, titles.size == size, titles.modified == modified { return titles.byID }
+        guard let data = try? Data(contentsOf: index) else { return titles?.byID ?? [:] }
+        let byID = Self.titles(fromIndex: data)
+        titles = (size, modified, byID)
+        return byID
+    }
+
+    /// `id` → `thread_name` from complete lines of `session_index.jsonl`; a later line of an id replaces an
+    /// earlier one, and an empty name removes the title.
+    static func titles(fromIndex data: Data) -> [String: String] {
+        var byID: [String: String] = [:]
+        guard let lastNewline = data.lastIndex(of: 0x0A) else { return byID }
+        for line in data[data.startIndex...lastNewline].split(separator: 0x0A, omittingEmptySubsequences: true) {
+            guard let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  let id = object["id"] as? String else { continue }
+            let name = (object["thread_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            byID[id] = name.isEmpty ? nil : name
+        }
+        return byID
     }
 
     /// What the probe knows of a rollout: the poll's summary, otherwise its first line (read once).
@@ -212,12 +260,14 @@ public final class CodexRolloutProbe: SessionProbe {
     public static func entry(source: String, originator: String?) -> Entry {
         switch source {
         case "cli": return .cli
-        case "vscode": return .gui
+        // The desktop app records its sessions with the editor extension's source; its originator tells them apart.
+        case "vscode": return originator == "Codex Desktop" ? .desktop : .gui
         case "exec", "mcp", "app_server": return .hosted
         default:
             switch originator {
             case "codex_cli_rs"?: return .cli
-            case "Codex Desktop"?, "codex_vscode"?: return .gui
+            case "Codex Desktop"?: return .desktop
+            case "codex_vscode"?: return .gui
             case "codex_exec"?: return .hosted
             default: return .unknown
             }

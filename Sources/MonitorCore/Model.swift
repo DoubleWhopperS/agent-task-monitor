@@ -8,9 +8,12 @@ public enum Runtime: String, Codable, CaseIterable, Sendable {
 }
 
 /// Where a session was started from.
-/// `hosted` means a platform drove the session programmatically (SDK / `exec` style runs).
+/// `desktop` is the runtime's own desktop app (the Claude app, the Codex app); `gui` is any other graphical
+/// entry (an editor extension, the Antigravity IDE). `hosted` means a platform drove the session
+/// programmatically (SDK / `exec` style runs).
 public enum Entry: String, Codable, Sendable {
     case cli
+    case desktop
     case gui
     case hosted
     case unknown
@@ -76,12 +79,20 @@ public struct SessionObservation: Sendable, Equatable {
     /// The runtime's process for the session, when the data source records it (Claude Code's registry).
     /// Used only to find the app that hosts the session; never printed or saved.
     public var pid: Int32?
+    /// The session's title as the runtime names it (PLAN v3 C1): the registry's `name` unless it was derived
+    /// from the folder, Codex's `thread_name`, Antigravity's `title`. Kept in memory only: never saved, logged
+    /// or printed (probe output carries its length).
+    public var title: String?
+    /// The desktop app's own id of the session (Claude registry `hostSessionId`), for the experimental link
+    /// to it. In memory only.
+    public var hostSessionID: String?
 
     public init(
         runtime: Runtime, entry: Entry, entryRaw: String, sessionID: String, cwd: String?,
         state: SessionState, rawStatus: String, processAlive: Bool?, startedAt: Date?,
         statusUpdatedAt: Date?, lastUserInputAt: Date?, parentSessionID: String?, isSubagent: Bool,
-        turnStartedAt: Date? = nil, turnEndedAt: Date? = nil, pid: Int32? = nil
+        turnStartedAt: Date? = nil, turnEndedAt: Date? = nil, pid: Int32? = nil, title: String? = nil,
+        hostSessionID: String? = nil
     ) {
         self.runtime = runtime
         self.entry = entry
@@ -99,6 +110,8 @@ public struct SessionObservation: Sendable, Equatable {
         self.turnStartedAt = turnStartedAt
         self.turnEndedAt = turnEndedAt
         self.pid = pid
+        self.title = title
+        self.hostSessionID = hostSessionID
     }
 }
 

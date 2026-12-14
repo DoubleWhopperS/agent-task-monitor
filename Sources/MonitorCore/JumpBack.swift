@@ -16,15 +16,21 @@ public struct SessionLocation: Equatable, Sendable {
     /// have ended (from the last poll). Where the source records no process, the CLIs in the folder are
     /// trusted only when each of these sessions, and this one, can have a process of its own among them.
     public var otherSessionsInFolder: [Date]
+    /// A desktop app session is hosted by the app itself, whatever its folder.
+    public var entry: Entry
+    /// The desktop app's own id of the session (Claude registry `hostSessionId`), for `JumpBack.sessionURL`.
+    public var hostSessionID: String?
 
     public init(runtime: Runtime, sessionID: String, cwd: String?, pid: Int32?, lastActivityAt: Date? = nil,
-                otherSessionsInFolder: [Date] = []) {
+                otherSessionsInFolder: [Date] = [], entry: Entry = .cli, hostSessionID: String? = nil) {
         self.runtime = runtime
         self.sessionID = sessionID
         self.cwd = cwd
         self.pid = pid
         self.lastActivityAt = lastActivityAt
         self.otherSessionsInFolder = otherSessionsInFolder
+        self.entry = entry
+        self.hostSessionID = hostSessionID
     }
 
     /// What the clipboard gets when the host app cannot be brought forward: the working directory and the
@@ -45,7 +51,8 @@ public struct HostApplication: Equatable, Sendable {
     }
 }
 
-/// Finds the app that hosts a session: the session's process (the one the data source records, otherwise
+/// Finds the app that hosts a session. A desktop app session is hosted by the runtime's desktop app (the
+/// Claude app; the Codex app, which ships as ChatGPT.app). Otherwise: the session's process (the one the data source records, otherwise
 /// the runtime's CLIs in the session's folder that could be it), then its parents up to the first one that
 /// is a regular app. Nothing is found when the session's own process cannot be told: those processes lead
 /// to different apps (or some to none, e.g. under tmux), or the sessions in the folder cannot each have a
@@ -85,6 +92,9 @@ public struct HostLocator: Sendable {
     /// known to have ended can have a process of its own among the folder's CLIs; if not, some session's
     /// process has exited, perhaps this one's, and none is trusted.
     func candidates(_ location: SessionLocation) -> [ProcessRecord] {
+        if location.entry == .desktop {
+            return processes.processes(matching: Self.desktopAppNames(location.runtime))
+        }
         let folder = location.cwd.map(canonicalPath)
         let clis = processes.processes(matching: Self.cliNames(location.runtime))
         if let pid = location.pid, let process = clis.first(where: { $0.pid == pid }),
@@ -135,11 +145,24 @@ public struct HostLocator: Sendable {
         case .antigravity: return { $0 == "agy" }
         }
     }
+
+    /// Process names of each runtime's desktop app (its main executable). The Codex desktop app ships inside
+    /// ChatGPT.app (bundle `com.openai.codex`); a standalone build is named Codex.
+    public static func desktopAppNames(_ runtime: Runtime) -> @Sendable (String) -> Bool {
+        switch runtime {
+        case .claudeCode: return { $0 == "Claude" }
+        case .codex: return { $0 == "ChatGPT" || $0 == "Codex" }
+        case .antigravity: return { _ in false }
+        }
+    }
 }
 
 /// What a click on a card did. A 「等你处理」 entry is handled either way (`HandledReason.openedCard`); a
 /// 「正在运行」 card stays as it is.
 public enum JumpBackOutcome: Equatable, Sendable {
+    /// The experimental link to the session (`JumpBack.sessionURL`) was handed to the system, which found an
+    /// app for it. Whether the app shows that session is not known (PLAN v3 C4, checklist item U5).
+    case openedSession
     /// The app hosting the session was brought to the front.
     case activated(String)
     /// No hosting app was found, or it did not come forward: the clipboard holds the working directory and
@@ -152,6 +175,7 @@ public enum JumpBackOutcome: Equatable, Sendable {
     /// One line for the panel.
     public var notice: String {
         switch self {
+        case .openedSession: return "已请 Claude 打开这个会话（实验功能）"
         case .activated(let app): return "已切换到 \(app)"
         case .copied: return "没找到会话所在的应用，已复制工作目录和会话标识"
         case .copiedProject: return "已不知道这个会话在哪，已复制项目名"
@@ -161,9 +185,15 @@ public enum JumpBackOutcome: Equatable, Sendable {
 
 /// A click on a card: bring the hosting app forward when it can be found, otherwise copy what finds the
 /// session again. No AppleScript and nothing that needs Accessibility or Automation access:
-/// `activate` only asks the system to activate a running app.
+/// `activate` only asks the system to activate a running app, `openURL` only hands a link to the system.
 public enum JumpBack {
+    /// - Parameters:
+    ///   - openSessionLinks: the experimental setting (`Preferences.experimentalSessionLinks`). Only when it is
+    ///     on, a Claude desktop session with a `hostSessionID` is opened through `sessionURL`; when the system
+    ///     cannot open the link, the app is brought forward as usual. Off, no link is opened.
     public static func perform(location: SessionLocation?, project: String,
+                               openSessionLinks: Bool = false,
+                               openURL: (URL) -> Bool = { _ in false },
                                locate: (SessionLocation) -> HostApplication?,
                                activate: (HostApplication) -> Bool,
                                copy: (String) -> Void) -> JumpBackOutcome {
@@ -171,10 +201,26 @@ public enum JumpBack {
             copy(project)
             return .copiedProject
         }
+        if openSessionLinks, let url = sessionURL(location), openURL(url) {
+            return .openedSession
+        }
         if let app = locate(location), activate(app) {
             return .activated(app.name)
         }
         copy(location.clipboardText)
         return .copied
+    }
+
+    /// `claude://code/continue?session=<hostSessionId>` for a Claude desktop session: a route the Claude app
+    /// registers, undocumented and unverified (PLAN v3 C4). nil for any other session.
+    public static func sessionURL(_ location: SessionLocation) -> URL? {
+        guard location.runtime == .claudeCode, location.entry == .desktop,
+              let id = location.hostSessionID, !id.isEmpty else { return nil }
+        var components = URLComponents()
+        components.scheme = "claude"
+        components.host = "code"
+        components.path = "/continue"
+        components.queryItems = [URLQueryItem(name: "session", value: id)]
+        return components.url
     }
 }

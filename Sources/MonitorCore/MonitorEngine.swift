@@ -15,6 +15,43 @@ public struct NotificationRequest: Codable, Equatable, Sendable {
     public var at: Date
     /// Play the notification sound (the 「提示音」 setting).
     public var sound: Bool = true
+    /// The session's title for the notification text (PLAN v3 C2-A); nil without one and in privacy mode.
+    /// Not part of the logged form (`notifications.jsonl` never holds a title).
+    public var title: String? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, reminder, entryID, runtime, reason, project, enteredAt, at, sound
+    }
+
+    /// What the notification shows: 「项目名 · 标题 · 已完成」 (no title when there is none or in privacy mode)
+    /// and the body. Never carries a session id or its prefix.
+    public var content: (title: String, body: String) {
+        let heading = [project, title ?? "", reason.label].filter { !$0.isEmpty }.joined(separator: " · ")
+        let source = runtime.displayName
+        switch kind {
+        case .first:
+            return (heading, "\(source) 的任务等你处理")
+        case .reminder:
+            let waited = PanelModel.duration(at.timeIntervalSince(enteredAt))
+            let last = reminder >= MonitorEngine.reminderOffsets.count ? "，之后不再提醒" : ""
+            return (heading, "\(source) 的任务已等 \(waited)（提醒\(last)）")
+        }
+    }
+}
+
+/// What tells a session apart on its card (PLAN v3 C1): the runtime's title, and for cards without one, the
+/// session's start and id (`PanelModel` shows a short prefix). Kept in memory only: `MonitorSnapshot` leaves
+/// it out of its saved form.
+public struct SessionLabel: Equatable, Sendable {
+    public var title: String?
+    public var sessionID: String
+    public var startedAt: Date?
+
+    public init(title: String?, sessionID: String, startedAt: Date?) {
+        self.title = title
+        self.sessionID = sessionID
+        self.startedAt = startedAt
+    }
 }
 
 /// What the user did with a notification.
@@ -85,15 +122,23 @@ public struct MonitorSnapshot: Codable, Equatable, Sendable {
     public var runtimes: [RuntimeStatus]
     /// Active subagent sessions per parent `sessionKey`, for parents in 「等你处理」 as well as running ones.
     public var subagents: [String: Int]
+    /// Titles and fallback labels per `sessionKey`. Memory only: not among `CodingKeys`, so `state.json` never
+    /// holds a title or a session id.
+    public var labels: [String: SessionLabel]
+
+    private enum CodingKeys: String, CodingKey {
+        case takenAt, attention, running, handled, runtimes, subagents
+    }
 
     public init(takenAt: Date, attention: [AttentionEntry], running: [RunningItem], handled: [AttentionEntry], runtimes: [RuntimeStatus],
-                subagents: [String: Int] = [:]) {
+                subagents: [String: Int] = [:], labels: [String: SessionLabel] = [:]) {
         self.takenAt = takenAt
         self.attention = attention
         self.running = running
         self.handled = handled
         self.runtimes = runtimes
         self.subagents = subagents
+        self.labels = labels
     }
 
     public static let empty = MonitorSnapshot(takenAt: .distantPast, attention: [], running: [], handled: [], runtimes: [])
@@ -107,6 +152,7 @@ public struct MonitorSnapshot: Codable, Equatable, Sendable {
         handled = try container.decode([AttentionEntry].self, forKey: .handled)
         runtimes = try container.decode([RuntimeStatus].self, forKey: .runtimes)
         subagents = try container.decodeIfPresent([String: Int].self, forKey: .subagents) ?? [:]
+        labels = [:]
     }
 }
 
@@ -173,6 +219,8 @@ public final class MonitorEngine {
     /// known to have ended (by session key). Lets jumping back tell whether a session's process is among the
     /// CLIs in its folder. Never saved.
     private var folderSessions: [String: [String: Date]] = [:]
+    /// Titles and fallback labels of the sessions of the last poll, and of sessions with an open entry. Never saved.
+    private var labels: [String: SessionLabel] = [:]
     private var lastRunning: [RunningItem] = []
     private var lastSubagents: [String: Int] = [:]
     private var lastRuntimes: [RuntimeStatus] = []
@@ -208,6 +256,7 @@ public final class MonitorEngine {
     public func update(results: [ProbeResult], now: Date) {
         var seen = Set<String>()
         var located: [String: SessionLocation] = [:]
+        var labeled: [String: SessionLabel] = [:]
         var inFolders: [String: [String: Date]] = [:]
         var resolved: [String: String] = [:] // recorded working directory → resolved path, once per poll
         var running: [RunningItem] = []
@@ -240,7 +289,9 @@ public final class MonitorEngine {
                 let lastActivity = [session.startedAt, session.turnStartedAt, session.statusUpdatedAt, session.lastUserInputAt]
                     .compactMap { $0 }.max()
                 located[key] = SessionLocation(runtime: session.runtime, sessionID: session.sessionID, cwd: session.cwd,
-                                               pid: session.pid, lastActivityAt: lastActivity)
+                                               pid: session.pid, lastActivityAt: lastActivity, entry: session.entry,
+                                               hostSessionID: session.hostSessionID)
+                labeled[key] = SessionLabel(title: session.title, sessionID: session.sessionID, startedAt: session.startedAt)
                 if let cwd = session.cwd, session.processAlive != false, let lastActivity {
                     if resolved[cwd] == nil { resolved[cwd] = canonicalPath(cwd) }
                     inFolders[Self.folderKey(session.runtime, resolved[cwd]!), default: [:]][key] = lastActivity
@@ -281,8 +332,10 @@ public final class MonitorEngine {
 
         for entry in ledger.open where located[entry.sessionKey] == nil {
             located[entry.sessionKey] = locations[entry.sessionKey]
+            labeled[entry.sessionKey] = labels[entry.sessionKey]
         }
         locations = located
+        labels = labeled
         folderSessions = inFolders
         for index in running.indices {
             running[index].subagents = subagents[running[index].id] ?? 0
@@ -397,7 +450,8 @@ public final class MonitorEngine {
         ledger.add(entry)
         guard !preferences.isMuted(at: now) else { return }
         send(NotificationRequest(kind: .first, reminder: 0, entryID: entry.id, runtime: entry.runtime, reason: reason,
-                                 project: entry.project, enteredAt: entry.enteredAt, at: now, sound: preferences.sound))
+                                 project: entry.project, enteredAt: entry.enteredAt, at: now, sound: preferences.sound,
+                                 title: notificationTitle(session.title)))
     }
 
     /// Sends due reminders, drops old handled entries and refreshes the snapshot.
@@ -418,7 +472,7 @@ public final class MonitorEngine {
             guard !muted else { continue }
             send(NotificationRequest(kind: .reminder, reminder: due, entryID: entry.id, runtime: entry.runtime,
                                      reason: entry.reason, project: entry.project, enteredAt: entry.enteredAt, at: now,
-                                     sound: preferences.sound))
+                                     sound: preferences.sound, title: notificationTitle(labels[entry.sessionKey]?.title)))
         }
         ledger.prune(handledBefore: now.addingTimeInterval(-max(preferences.handledRetention, Self.handledKeptForDuplicates)))
         rebuildSnapshot(now: now)
@@ -501,6 +555,11 @@ public final class MonitorEngine {
         response == .opened
     }
 
+    /// The title a notification carries: none in privacy mode (PLAN v3 C2-A).
+    private func notificationTitle(_ title: String?) -> String? {
+        preferences.privacyMode ? nil : title
+    }
+
     private func send(_ request: NotificationRequest) {
         store?.appendNotification(request)
         notify(request)
@@ -515,7 +574,8 @@ public final class MonitorEngine {
             handled: ledger.shownHandled(now: now, retention: preferences.handledRetention)
                 .sorted { ($0.handledAt ?? now) > ($1.handledAt ?? now) },
             runtimes: lastRuntimes,
-            subagents: lastSubagents
+            subagents: lastSubagents,
+            labels: labels
         )
         let changed = next.attention != snapshot.attention || next.running != snapshot.running
             || next.handled != snapshot.handled || next.runtimes != snapshot.runtimes || next.subagents != snapshot.subagents

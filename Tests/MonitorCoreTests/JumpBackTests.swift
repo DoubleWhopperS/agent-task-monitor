@@ -227,3 +227,105 @@ import Testing
         #expect(observation.pid == 4242)
     }
 }
+
+/// AC26 (PLAN v3 C3, C4): a desktop session goes back to its desktop app; the experimental link to a Claude
+/// desktop session is opened only with the setting on, and a link that does not open falls back to the app.
+/// The link is only ever handed to a stand-in here.
+extension JumpBackTests {
+    static let hostSession = "local_00000000-0000-4000-8000-000000000777"
+
+    /// The Claude app with a desktop session's process under it, the ChatGPT app (the Codex desktop app) with its
+    /// app server, and a terminal `claude` in the same folder.
+    static let desktopProcesses = StubProcesses(records: [
+        ProcessRecord(pid: 2889, name: "Claude", cwd: "/"),
+        ProcessRecord(pid: 1702, name: "claude", cwd: folder),
+        ProcessRecord(pid: 6595, name: "ChatGPT", cwd: "/"),
+        ProcessRecord(pid: 6648, name: "codex", cwd: "/"),
+        ProcessRecord(pid: 900, name: "Terminal", cwd: "/"),
+        ProcessRecord(pid: 901, name: "claude", cwd: folder),
+    ])
+    static let locator = HostLocator(processes: desktopProcesses, application: { pid in
+        [2889: "Claude", 6595: "ChatGPT", 900: "Terminal"][pid].map { HostApplication(pid: pid, name: $0) }
+    })
+
+    static func location(_ runtime: Runtime, _ entry: Entry, host: String? = hostSession) -> SessionLocation {
+        SessionLocation(runtime: runtime, sessionID: "session-d", cwd: folder, pid: nil, entry: entry, hostSessionID: host)
+    }
+
+    @Test func desktopSessionsGoBackToTheirDesktopApp() {
+        #expect(Self.locator.locate(Self.location(.claudeCode, .desktop))?.name == "Claude")
+        #expect(Self.locator.locate(Self.location(.codex, .desktop, host: nil))?.name == "ChatGPT")
+        // Without the desktop app running there is nothing to bring forward.
+        let none = HostLocator(processes: StubProcesses(records: [ProcessRecord(pid: 901, name: "claude", cwd: Self.folder)]),
+                               application: { _ in HostApplication(pid: 1, name: "Terminal") })
+        #expect(none.locate(Self.location(.claudeCode, .desktop)) == nil)
+    }
+
+    @Test func theEngineKeepsWhatTheRegistryRecordsForTheClick() throws {
+        let claude = try SyntheticClaude()
+        try claude.write(pid: 1601, status: "busy", at: 1, entrypoint: "claude-desktop", cwd: Self.folder, hostSessionId: Self.hostSession)
+        let (engine, _) = makeEngine([claude.probe(alive: [1601])])
+        engine.poll(now: syntheticBase.addingTimeInterval(2))
+        try claude.write(pid: 1601, status: "idle", at: 13, entrypoint: "claude-desktop", cwd: Self.folder, hostSessionId: Self.hostSession)
+        engine.poll(now: syntheticBase.addingTimeInterval(14))
+        let id = try #require(engine.snapshot.attention.first?.id)
+        let target = try #require(engine.openCard(id: id, now: syntheticBase.addingTimeInterval(20)))
+        #expect(target.location?.entry == .desktop)
+        #expect(target.location?.hostSessionID == Self.hostSession)
+        #expect(target.location.flatMap(JumpBack.sessionURL)?.absoluteString == "claude://code/continue?session=\(Self.hostSession)")
+    }
+
+    private func click(_ location: SessionLocation, links: Bool, opens: Bool) -> (JumpBackOutcome, [URL], Desk) {
+        let desk = Desk()
+        var opened: [URL] = []
+        let outcome = JumpBack.perform(location: location, project: "demo-project", openSessionLinks: links,
+                                       openURL: { opened.append($0); return opens },
+                                       locate: Self.locator.locate, activate: desk.activate, copy: desk.copy)
+        return (outcome, opened, desk)
+    }
+
+    @Test func withTheSettingOffNoLinkIsOpened() {
+        let (outcome, opened, desk) = click(Self.location(.claudeCode, .desktop), links: false, opens: true)
+        #expect(opened.isEmpty)
+        #expect(outcome == .activated("Claude"))
+        #expect(desk.activated.map(\.name) == ["Claude"])
+        #expect(Preferences.default.experimentalSessionLinks == false)
+    }
+
+    @Test func withTheSettingOnTheClaudeDesktopSessionLinkIsOpened() {
+        let (outcome, opened, desk) = click(Self.location(.claudeCode, .desktop), links: true, opens: true)
+        #expect(opened.map(\.absoluteString) == ["claude://code/continue?session=\(Self.hostSession)"])
+        #expect(outcome == .openedSession)
+        #expect(desk.activated.isEmpty && desk.clipboard == nil)
+    }
+
+    @Test func aLinkThatDoesNotOpenFallsBackToTheApp() {
+        let (outcome, opened, desk) = click(Self.location(.claudeCode, .desktop), links: true, opens: false)
+        #expect(opened.count == 1)
+        #expect(outcome == .activated("Claude"))
+        #expect(desk.activated.map(\.name) == ["Claude"])
+    }
+
+    @Test func onlyAClaudeDesktopSessionWithAHostIdGetsALink() {
+        for location in [Self.location(.codex, .desktop), Self.location(.claudeCode, .desktop, host: nil),
+                         Self.location(.claudeCode, .desktop, host: ""), Self.location(.claudeCode, .cli),
+                         Self.location(.antigravity, .gui)] {
+            #expect(JumpBack.sessionURL(location) == nil)
+            let (_, opened, _) = click(location, links: true, opens: true)
+            #expect(opened.isEmpty, "\(location.runtime) \(location.entry)")
+        }
+    }
+
+    /// No AppleScript and nothing that needs Accessibility access anywhere in the product.
+    @Test func noAutomationInterfaces() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources")
+        let files = try #require(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
+            .compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
+        #expect(files.count > 10)
+        for file in files {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            for word in ["NSAppleScript", "osascript", "AXUIElement"] { #expect(!text.contains(word), "\(file.lastPathComponent)") }
+        }
+    }
+}

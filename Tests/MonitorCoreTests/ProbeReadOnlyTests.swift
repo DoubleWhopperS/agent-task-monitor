@@ -34,7 +34,8 @@ import Testing
         let tree = FileManager.default.temporaryDirectory.appendingPathComponent("atm-readonly-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: Fixtures.root.appendingPathComponent("claude/sessions"), to: tree.appendingPathComponent("claude-sessions"))
-        try FileManager.default.copyItem(at: Fixtures.root.appendingPathComponent("codex/sessions"), to: tree.appendingPathComponent("codex-sessions"))
+        // Rollouts and the session index (`session_index.jsonl` next to `sessions`), as under ~/.codex.
+        try FileManager.default.copyItem(at: Fixtures.root.appendingPathComponent("codex"), to: tree.appendingPathComponent("codex"))
         try Fixtures.antigravityWALCopy("cli", to: tree.appendingPathComponent("antigravity-cli"), keepSharedMemory: false)
         try Fixtures.antigravityWALCopy("ide", to: tree.appendingPathComponent("antigravity-ide"), keepSharedMemory: true)
         try appState(tree.appendingPathComponent("app-state"))
@@ -61,7 +62,7 @@ import Testing
     static func rootOptions(_ tree: URL) -> [String] {
         [
             "--claude-root", tree.appendingPathComponent("claude-sessions").path,
-            "--codex-root", tree.appendingPathComponent("codex-sessions").path,
+            "--codex-root", tree.appendingPathComponent("codex/sessions").path,
             "--antigravity-cli-root", tree.appendingPathComponent("antigravity-cli").path,
             "--antigravity-ide-root", tree.appendingPathComponent("antigravity-ide").path,
         ]
@@ -104,6 +105,7 @@ import Testing
         let roots = Self.rootOptions(tree)
         let appState = tree.appendingPathComponent("app-state")
         #expect(before.keys.contains("/app-state/ledger.json"))
+        #expect(before.keys.contains("/codex/session_index.jsonl"))
         // monitor keeps its own state outside the tree.
         let monitorState = FileManager.default.temporaryDirectory.appendingPathComponent("atm-monitor-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: monitorState) }
@@ -202,5 +204,21 @@ import Testing
         #expect(result.status == .ok)
         #expect(!result.sessions.isEmpty)
         #expect(try Self.manifest(root) == before)
+    }
+}
+
+/// AC23 (PLAN v3 C1): the product names none of the files and columns that hold conversation text.
+extension ProbeReadOnlyTests {
+    @Test func theSourcesNameNoConversationStore() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources")
+        let files = try #require(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
+            .compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
+        #expect(files.count > 10)
+        let pattern = try Regex(#"\.claude/projects|claude-code-sessions|raw_summary|step_payload"#)
+        for file in files {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            #expect(text.firstMatch(of: pattern) == nil, "\(file.lastPathComponent)")
+        }
     }
 }

@@ -92,6 +92,9 @@ public struct AttentionCard: Equatable, Identifiable, Sendable {
     /// Task title and latest step; empty when the source has none, and always in privacy mode.
     public var title: String
     public var summary: String
+    /// For a card without a title among two or more such cards of the same runtime and project: when the
+    /// session started and the start of its id, e.g. 「14:02 开始 · 3f9a1c」. Empty otherwise and in privacy mode.
+    public var identity: String = ""
     public var reason: AttentionReason
     public var waited: TimeInterval
     /// e.g. 「已完成 · 已等 28 分钟」
@@ -108,6 +111,8 @@ public struct RunningCard: Equatable, Identifiable, Sendable {
     /// Task title and latest step; empty when the source has none, and always in privacy mode.
     public var title: String
     public var summary: String
+    /// See `AttentionCard.identity`.
+    public var identity: String = ""
     public var running: TimeInterval
     /// e.g. 「已运行 6 分钟」
     public var runningText: String
@@ -140,16 +145,20 @@ public struct PanelModel: Equatable, Sendable {
     public var running: [RunningCard]
     public var handled: [HandledCard]
 
-    public init(snapshot: MonitorSnapshot, filter: RuntimeFilter = .all, now: Date, privacy: Bool = false) {
+    /// - Parameter timeZone: for the start times of `identity`.
+    public init(snapshot: MonitorSnapshot, filter: RuntimeFilter = .all, now: Date, privacy: Bool = false,
+                timeZone: TimeZone = .current) {
         self.filter = filter
         self.privacy = privacy
         let text = { (value: String?) in privacy ? "" : value ?? "" }
+        // The runtime's title (memory only), else the one demo data carries.
+        let title = { (key: String, stored: String?) in text(snapshot.labels[key]?.title ?? stored) }
         // Longest wait first.
         attention = snapshot.attention.filter { filter.includes($0.runtime) }
             .map { entry in
                 let waited = max(0, now.timeIntervalSince(entry.enteredAt))
                 return AttentionCard(id: entry.id, runtime: entry.runtime, source: Self.source(entry.runtime, entry.entry),
-                                     project: entry.project, title: text(entry.title), summary: text(entry.summary),
+                                     project: entry.project, title: title(entry.sessionKey, entry.title), summary: text(entry.summary),
                                      reason: entry.reason, waited: waited,
                                      statusText: "\(entry.reason.label) · 已等 \(Self.duration(waited))",
                                      subagentText: Self.subagentText(snapshot.subagents[entry.sessionKey] ?? 0))
@@ -165,11 +174,21 @@ public struct PanelModel: Equatable, Sendable {
                 if item.state == .waiting { badges.append("等待确认") }
                 let lastActive = item.lastActiveAt.map { "最近活跃 \(Self.ago(now.timeIntervalSince($0)))" } ?? "最近活跃时间未知"
                 return RunningCard(id: item.id, runtime: item.runtime, source: Self.source(item.runtime, item.entry),
-                                   project: item.project, title: text(item.title), summary: text(item.summary), running: elapsed, runningText: "已运行 \(Self.duration(elapsed))",
+                                   project: item.project, title: title(item.id, item.title), summary: text(item.summary), running: elapsed, runningText: "已运行 \(Self.duration(elapsed))",
                                    lastActiveText: lastActive, badges: badges,
                                    subagentText: Self.subagentText(item.subagents))
             }
             .sorted { ($0.running, $1.id) > ($1.running, $0.id) }
+        if !privacy {
+            let keys = Dictionary(uniqueKeysWithValues: snapshot.attention.map { ($0.id, $0.sessionKey) })
+            let untitled = attention.filter { $0.title.isEmpty }.map { ($0.id, $0.runtime, $0.project, keys[$0.id] ?? "") }
+                + running.filter { $0.title.isEmpty }.map { ($0.id, $0.runtime, $0.project, $0.id) }
+            let identities = Self.identities(untitled.map { card in
+                (card.0, "\(card.1.rawValue)\u{1F}\(card.2)", snapshot.labels[card.3])
+            }, now: now, timeZone: timeZone)
+            for index in attention.indices { attention[index].identity = identities[attention[index].id] ?? "" }
+            for index in running.indices { running[index].identity = identities[running[index].id] ?? "" }
+        }
         handled = snapshot.handled.filter { filter.includes($0.runtime) }
             .map { entry in
                 let how = entry.handledBy?.label ?? "已处理"
@@ -181,6 +200,33 @@ public struct PanelModel: Equatable, Sendable {
 
     public var counts: (attention: Int, running: Int, handled: Int) {
         (attention.count, running.count, handled.count)
+    }
+
+    /// Fallback labels for cards without a title (PLAN v3 C1): within each group (runtime and project) of two
+    /// or more such cards, every card whose session is known gets its start time and the first characters of
+    /// its id, 6 or as many more as it takes for the labels of the group to differ (Codex ids begin with
+    /// their creation time, so sessions started close together share their first characters).
+    static func identities(_ cards: [(id: String, group: String, label: SessionLabel?)], now: Date,
+                           timeZone: TimeZone) -> [String: String] {
+        var result: [String: String] = [:]
+        for (_, members) in Dictionary(grouping: cards, by: \.group) where members.count >= 2 {
+            let known = members.compactMap { card in card.label.map { (card.id, startText($0.startedAt, now: now, timeZone: timeZone), $0.sessionID.filter { $0 != "-" }) } }
+            let longest = known.map(\.2.count).max() ?? 0
+            var length = 6
+            while length < longest, Set(known.map { "\($0.1)\($0.2.prefix(length))" }).count < known.count { length += 1 }
+            for (id, start, sessionID) in known { result[id] = "\(start) · \(sessionID.prefix(length))" }
+        }
+        return result
+    }
+
+    /// 「14:02 开始」 today, 「12月13日 14:02 开始」 on another day, 「开始时间未知」.
+    static func startText(_ date: Date?, now: Date, timeZone: TimeZone) -> String {
+        guard let date else { return "开始时间未知" }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let time = calendar.dateComponents([.month, .day, .hour, .minute], from: date)
+        let clock = String(format: "%02d:%02d", time.hour ?? 0, time.minute ?? 0)
+        return calendar.isDate(date, inSameDayAs: now) ? "\(clock) 开始" : "\(time.month ?? 0)月\(time.day ?? 0)日 \(clock) 开始"
     }
 
     /// 「含 N 个子会话」, empty without active subagents.
@@ -213,7 +259,7 @@ public struct PanelModel: Equatable, Sendable {
 }
 
 /// Synthetic data for `--demo` and `--render-demo`: invented project names and task titles, no real session.
-/// Live data has no task titles (see `AttentionEntry.title`); the demo shows what privacy mode hides.
+/// Live titles come from the runtimes and stay in memory (`SessionLabel`); live cards have no latest step.
 public enum DemoData {
     public static let now = Date(timeIntervalSince1970: 1_767_225_600) // 2026-01-01T00:00:00Z
     /// The invented task titles of the demo cards (privacy mode hides them).

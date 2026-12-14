@@ -55,14 +55,20 @@ enum HostApps {
         return app.activate(from: NSRunningApplication.current, options: [])
     }
 
+    /// Hands a link to the system (the experimental link to a Claude desktop session); false when no app
+    /// takes it.
+    static func open(_ url: URL) -> Bool {
+        NSWorkspace.shared.open(url)
+    }
+
     static func copy(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
     }
 
-    /// `target.host` was looked up on the engine queue; only activating and copying happen here.
-    static func jumpBack(to target: JumpTarget) -> JumpBackOutcome {
-        JumpBack.perform(location: target.location, project: target.project, locate: { _ in target.host },
-                         activate: activate, copy: copy)
+    /// `target.host` was looked up on the engine queue; only opening the link, activating and copying happen here.
+    static func jumpBack(to target: JumpTarget, openSessionLinks: Bool) -> JumpBackOutcome {
+        JumpBack.perform(location: target.location, project: target.project, openSessionLinks: openSessionLinks,
+                         openURL: open, locate: { _ in target.host }, activate: activate, copy: copy)
     }
 }

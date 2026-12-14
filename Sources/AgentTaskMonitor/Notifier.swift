@@ -27,16 +27,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
     func post(_ request: NotificationRequest) {
         guard let center else { return }
         let content = UNMutableNotificationContent()
-        content.title = "\(request.project) · \(request.reason.label)"
-        let source = request.runtime.displayName
-        switch request.kind {
-        case .first:
-            content.body = "\(source) 的任务等你处理"
-        case .reminder:
-            let waited = PanelModel.duration(request.at.timeIntervalSince(request.enteredAt))
-            let last = request.reminder >= MonitorEngine.reminderOffsets.count ? "，之后不再提醒" : ""
-            content.body = "\(source) 的任务已等 \(waited)（提醒\(last)）"
-        }
+        (content.title, content.body) = request.content
         content.sound = request.sound ? .default : nil
         content.categoryIdentifier = "attention"
         content.threadIdentifier = request.entryID

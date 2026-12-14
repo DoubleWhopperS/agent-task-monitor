@@ -87,3 +87,65 @@ import Testing
         #expect(store.loadPreferences().privacyMode)
     }
 }
+
+/// AC22 (PLAN v3 C1, C2-A): privacy mode keeps titles and id prefixes off cards and notifications; otherwise the
+/// notification carries the title as 「项目名 · 标题 · 已完成」 and never an id.
+extension PrivacyModeTests {
+    @Test func privacyModeHidesTitlesAndIdPrefixesOnCards() {
+        let snapshot = PanelViewModelTests.snapshot(running: [
+            ("a", .claudeCode, "notes-app", "Synthetic task", "3f9a1c77-0000-4000-8000-000000000001", 50),
+            ("b", .claudeCode, "notes-app", nil, "b41e0d02-0000-4000-8000-000000000002", 40),
+            ("c", .claudeCode, "notes-app", nil, "c0ffee00-0000-4000-8000-000000000003", 30),
+        ])
+        let open = PanelViewModelTests.panel(snapshot)
+        #expect(open.running.filter { !$0.identity.isEmpty }.count == 2)
+        let privacy = PanelViewModelTests.panel(snapshot, privacy: true)
+        #expect(privacy.running.allSatisfy { $0.title.isEmpty && $0.identity.isEmpty })
+        let shown = privacy.running.flatMap { [$0.source, $0.project, $0.title, $0.identity, $0.runningText, $0.lastActiveText] + $0.badges }
+        #expect(!shown.contains { $0.contains("Synthetic") || $0.contains("b41e0d") || $0.contains("c0ffee") })
+    }
+
+    /// A Claude desktop session with a title finishes a long turn, then waits through a reminder.
+    private func notifications(privacy: Bool, title: String?) throws -> [NotificationRequest] {
+        let claude = try SyntheticClaude()
+        try claude.write(pid: 701, status: "busy", at: 1, entrypoint: "claude-desktop", cwd: "/work/notes-app", name: title)
+        let (engine, recorder) = makeEngine([claude.probe(alive: [701])])
+        var preferences = Preferences.default
+        preferences.privacyMode = privacy
+        engine.setPreferences(preferences, now: syntheticBase)
+        engine.poll(now: syntheticBase.addingTimeInterval(2))
+        try claude.write(pid: 701, status: "idle", at: 13, entrypoint: "claude-desktop", cwd: "/work/notes-app", name: title)
+        engine.poll(now: syntheticBase.addingTimeInterval(14))
+        engine.poll(now: syntheticBase.addingTimeInterval(14 + 15 * 60 + 1))
+        #expect(recorder.requests.map(\.kind) == [.first, .reminder])
+        return recorder.requests
+    }
+
+    @Test func notificationsCarryTheTitleOutsidePrivacyMode() throws {
+        let requests = try notifications(privacy: false, title: "Synthetic desktop task")
+        #expect(requests.allSatisfy { $0.title == "Synthetic desktop task" })
+        #expect(requests.map(\.content.title) == ["notes-app · Synthetic desktop task · 已完成", "notes-app · Synthetic desktop task · 已完成"])
+        #expect(requests.first?.content.body == "Claude Code 的任务等你处理")
+    }
+
+    @Test func privacyModeKeepsTheTitleOutOfNotifications() throws {
+        let requests = try notifications(privacy: true, title: "Synthetic desktop task")
+        #expect(requests.allSatisfy { $0.title == nil })
+        for request in requests {
+            let text = request.content.title + "\n" + request.content.body
+            #expect(!text.contains("Synthetic"))
+            #expect(request.content.title == "notes-app · 已完成")
+        }
+    }
+
+    @Test func notificationsNeverCarryAnIdPrefix() throws {
+        for privacy in [false, true] {
+            let requests = try notifications(privacy: privacy, title: nil)
+            let prefix = String(uuid(701).filter { $0 != "-" }.prefix(6))
+            for request in requests {
+                #expect(request.content.title == "notes-app · 已完成")
+                #expect(!(request.content.title + request.content.body).contains(prefix))
+            }
+        }
+    }
+}

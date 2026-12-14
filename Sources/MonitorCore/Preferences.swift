@@ -15,6 +15,9 @@ public struct Preferences: Codable, Equatable, Sendable {
     public var privacyMode: Bool
     /// Hours a handled entry stays in 「近期已处理」.
     public var handledRetentionHours: Int
+    /// Experimental, off by default (PLAN v3 C4): a click on a Claude desktop card opens the app's link to that
+    /// session (`JumpBack.sessionURL`) instead of only bringing the app forward.
+    public var experimentalSessionLinks: Bool = false
 
     public static let `default` = Preferences(reminderIntervalMinutes: 15, mutedUntil: nil, sound: true, privacyMode: false,
                                               handledRetentionHours: 24)
@@ -22,12 +25,14 @@ public struct Preferences: Codable, Equatable, Sendable {
     public static let reminderIntervalChoices: [Int?] = [5, 10, 15, 30, 60, nil]
     public static let handledRetentionChoices = [1, 24, 72, 168]
 
-    public init(reminderIntervalMinutes: Int?, mutedUntil: Date?, sound: Bool, privacyMode: Bool, handledRetentionHours: Int) {
+    public init(reminderIntervalMinutes: Int?, mutedUntil: Date?, sound: Bool, privacyMode: Bool, handledRetentionHours: Int,
+                experimentalSessionLinks: Bool = false) {
         self.reminderIntervalMinutes = reminderIntervalMinutes
         self.mutedUntil = mutedUntil
         self.sound = sound
         self.privacyMode = privacyMode
         self.handledRetentionHours = handledRetentionHours
+        self.experimentalSessionLinks = experimentalSessionLinks
     }
 
     /// Follow-up reminders after an entry entered 「等你处理」.
@@ -70,6 +75,7 @@ public struct Preferences: Codable, Equatable, Sendable {
         sound = try container.decodeIfPresent(Bool.self, forKey: .sound) ?? defaults.sound
         privacyMode = try container.decodeIfPresent(Bool.self, forKey: .privacyMode) ?? defaults.privacyMode
         handledRetentionHours = try container.decodeIfPresent(Int.self, forKey: .handledRetentionHours) ?? defaults.handledRetentionHours
+        experimentalSessionLinks = try container.decodeIfPresent(Bool.self, forKey: .experimentalSessionLinks) ?? defaults.experimentalSessionLinks
         // Only the values the settings page offers: anything else (an edited file) takes the default.
         if !Self.reminderIntervalChoices.contains(reminderIntervalMinutes) { reminderIntervalMinutes = defaults.reminderIntervalMinutes }
         if !Self.handledRetentionChoices.contains(handledRetentionHours) { handledRetentionHours = defaults.handledRetentionHours }
@@ -82,10 +88,11 @@ public struct Preferences: Codable, Equatable, Sendable {
         try container.encode(sound, forKey: .sound)
         try container.encode(privacyMode, forKey: .privacyMode)
         try container.encode(handledRetentionHours, forKey: .handledRetentionHours)
+        try container.encode(experimentalSessionLinks, forKey: .experimentalSessionLinks)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case reminderIntervalMinutes, mutedUntil, sound, privacyMode, handledRetentionHours
+        case reminderIntervalMinutes, mutedUntil, sound, privacyMode, handledRetentionHours, experimentalSessionLinks
     }
 }
 

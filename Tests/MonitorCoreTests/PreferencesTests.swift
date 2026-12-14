@@ -252,7 +252,7 @@ import Testing
         let store = temporaryStore()
         let (engine, _) = makeEngine(store: store)
         let chosen = Preferences(reminderIntervalMinutes: nil, mutedUntil: Date(timeIntervalSince1970: 1_800_000_900.5),
-                                 sound: false, privacyMode: true, handledRetentionHours: 168)
+                                 sound: false, privacyMode: true, handledRetentionHours: 168, experimentalSessionLinks: true)
         engine.setPreferences(chosen)
         let (restarted, _) = makeEngine(store: store)
         #expect(restarted.preferences == chosen)
@@ -267,6 +267,7 @@ import Testing
         var expected = Preferences.default
         expected.sound = false
         #expect(store.loadPreferences() == expected, "keys a file lacks take their default")
+        #expect(store.loadPreferences().experimentalSessionLinks == false, "a file from before PLAN v3 keeps the link off")
         try Data("not json".utf8).write(to: store.preferencesURL)
         #expect(store.loadPreferences() == .default)
     }

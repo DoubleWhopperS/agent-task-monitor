@@ -463,3 +463,156 @@ import Testing
         #expect(engine.snapshot.handled.first?.handledBy == .sessionClosed)
     }
 }
+
+/// AC25 (PLAN v3 C3-A): the desktop apps go through the same state machine as the CLIs, read through the real
+/// probes from synthetic data. A process vanishing mid-turn is only ever tested here, never on a real app.
+extension StateMachineTests {
+    /// A Claude desktop session (`entrypoint=claude-desktop`) whose process can be taken away.
+    private struct ClaudeDesktop {
+        let registry: SyntheticClaude
+        let processes = SwitchableProcesses([ProcessRecord(pid: 1501, name: "claude", cwd: "/work/desktop-notes")])
+        let engine: MonitorEngine
+        let recorder: NotificationRecorder
+
+        init() throws {
+            registry = try SyntheticClaude()
+            (engine, recorder) = makeEngine([ClaudeRegistryProbe(root: registry.root, processes: processes)])
+        }
+
+        func write(_ status: String, at seconds: TimeInterval) throws {
+            try registry.write(pid: 1501, status: status, at: seconds, entrypoint: "claude-desktop", cwd: "/work/desktop-notes",
+                               name: "Synthetic desktop task")
+        }
+
+        func poll(at seconds: TimeInterval) { engine.poll(now: syntheticBase.addingTimeInterval(seconds)) }
+    }
+
+    @Test func claudeDesktopBusyToIdleEntersOnceWithOneNotification() throws {
+        let desktop = try ClaudeDesktop()
+        try desktop.write("busy", at: 1)
+        desktop.poll(at: 2)
+        #expect(desktop.engine.snapshot.running.map(\.level) == [.full])
+        try desktop.write("idle", at: 13)
+        desktop.poll(at: 14)
+        desktop.poll(at: 16)
+        desktop.poll(at: 18)
+        #expect(desktop.engine.snapshot.attention.map(\.reason) == [.completed])
+        #expect(desktop.engine.snapshot.attention.first?.entry == .desktop)
+        #expect(desktop.recorder.firsts == 1)
+        #expect(desktop.recorder.requests.count == 1)
+    }
+
+    @Test func claudeDesktopShortTurnDoesNotEnter() throws {
+        let desktop = try ClaudeDesktop()
+        try desktop.write("busy", at: 1)
+        desktop.poll(at: 2)
+        try desktop.write("idle", at: 6)
+        desktop.poll(at: 7)
+        #expect(desktop.engine.snapshot.attention.isEmpty)
+        #expect(desktop.recorder.requests.isEmpty)
+    }
+
+    @Test func claudeDesktopBackToBusyHandlesTheEntry() throws {
+        let desktop = try ClaudeDesktop()
+        try desktop.write("busy", at: 1)
+        desktop.poll(at: 2)
+        try desktop.write("idle", at: 13)
+        desktop.poll(at: 14)
+        try desktop.write("busy", at: 30)
+        desktop.poll(at: 31)
+        #expect(desktop.engine.snapshot.attention.isEmpty)
+        #expect(desktop.engine.snapshot.handled.map(\.handledBy) == [.newInput])
+        #expect(desktop.engine.snapshot.running.count == 1)
+        #expect(desktop.recorder.requests.count == 1)
+    }
+
+    @Test func claudeDesktopProcessGoneWhileBusyIsAborted() throws {
+        let desktop = try ClaudeDesktop()
+        try desktop.write("busy", at: 1)
+        desktop.poll(at: 2)
+        desktop.processes.records = []
+        desktop.poll(at: 14)
+        #expect(desktop.engine.snapshot.attention.map(\.reason) == [.aborted])
+        #expect(desktop.recorder.firsts == 1)
+    }
+
+    // MARK: Codex desktop: one app process hosts every session
+
+    private func codexDesktop() throws -> (SyntheticCodex, SharedClock, MonitorEngine, NotificationRecorder) {
+        let codex = try SyntheticCodex(id: 930, cwd: "/work/desktop-api", desktop: true)
+        let clock = SharedClock(syntheticBase)
+        let (engine, recorder) = makeEngine([codex.probe(clock)])
+        return (codex, clock, engine, recorder)
+    }
+
+    private func poll(_ engine: MonitorEngine, _ clock: SharedClock, at seconds: TimeInterval) {
+        clock.now = syntheticBase.addingTimeInterval(seconds)
+        engine.poll(now: clock.now)
+    }
+
+    @Test func codexDesktopCompletedTurnEntersAndANewTurnHandlesIt() throws {
+        let (codex, clock, engine, recorder) = try codexDesktop()
+        try codex.event("user_message", at: 1)
+        try codex.event("task_started", at: 1)
+        poll(engine, clock, at: 2)
+        #expect(engine.snapshot.running.map(\.entry) == [.desktop])
+        try codex.event("task_complete", at: 13)
+        poll(engine, clock, at: 14)
+        poll(engine, clock, at: 16)
+        #expect(engine.snapshot.attention.map(\.reason) == [.completed])
+        #expect(recorder.requests.count == 1)
+
+        try codex.event("user_message", at: 40)
+        try codex.event("task_started", at: 40)
+        poll(engine, clock, at: 41)
+        #expect(engine.snapshot.attention.isEmpty)
+        #expect(engine.snapshot.handled.map(\.handledBy) == [.newInput])
+        #expect(engine.snapshot.running.count == 1)
+    }
+
+    @Test func codexDesktopAppQuittingMidTurnIsAborted() throws {
+        let (codex, clock, engine, recorder) = try codexDesktop()
+        try codex.event("task_started", at: 1)
+        poll(engine, clock, at: 2)
+        codex.processes.records = [] // the desktop app quit; its sessions' rollouts stay
+        poll(engine, clock, at: 14)
+        #expect(engine.snapshot.attention.map(\.reason) == [.aborted])
+        #expect(recorder.firsts == 1)
+    }
+
+    @Test func codexDesktopAppQuittingWhileIdleClosesTheEntry() throws {
+        let (codex, clock, engine, _) = try codexDesktop()
+        try codex.event("task_started", at: 1)
+        poll(engine, clock, at: 2)
+        try codex.event("task_complete", at: 13)
+        poll(engine, clock, at: 14)
+        #expect(engine.snapshot.attention.count == 1)
+        codex.processes.records = []
+        poll(engine, clock, at: 20)
+        #expect(engine.snapshot.attention.isEmpty)
+        #expect(engine.snapshot.handled.map(\.handledBy) == [.sessionClosed])
+    }
+
+    @Test func codexDesktopSubthreadsStayFolded() throws {
+        let (codex, clock, engine, recorder) = try codexDesktop()
+        try codex.event("task_started", at: 1)
+        let child = codex.root.appendingPathComponent("2026/01/15/rollout-2026-01-15T10-00-03-\(uuid(931)).jsonl")
+        let meta = "{\"id\":\"\(uuid(931))\",\"timestamp\":\"\(SyntheticCodex.stamp(3))\",\"cwd\":\"/work/desktop-api\",\"originator\":\"Codex Desktop\","
+            + "\"source\":{\"subagent\":{\"thread_spawn\":{\"depth\":1}}},\"parent_thread_id\":\"\(uuid(930))\"}"
+        let lines = ["{\"timestamp\":\"\(SyntheticCodex.stamp(3))\",\"type\":\"session_meta\",\"payload\":\(meta)}",
+                     "{\"timestamp\":\"\(SyntheticCodex.stamp(3))\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}",
+                     "{\"timestamp\":\"\(SyntheticCodex.stamp(15))\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}"]
+        try Data((lines[0] + "\n" + lines[1] + "\n").utf8).write(to: child)
+        poll(engine, clock, at: 4)
+        #expect(engine.snapshot.running.count == 1)
+        #expect(engine.snapshot.running.first?.subagents == 1)
+        let handle = try FileHandle(forWritingTo: child)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data((lines[2] + "\n").utf8))
+        try handle.close()
+        poll(engine, clock, at: 16)
+        #expect(engine.snapshot.attention.isEmpty, "a subthread's finished turn does not enter")
+        #expect(recorder.requests.isEmpty)
+        #expect(engine.snapshot.running.first?.subagents == 0)
+    }
+}

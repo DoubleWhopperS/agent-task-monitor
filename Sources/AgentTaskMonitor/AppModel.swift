@@ -73,7 +73,8 @@ final class AppModel {
         }
         runner.openCard(id: id) { target in
             Task { @MainActor in
-                self.notice = target.map { HostApps.jumpBack(to: $0).notice } ?? "这个任务已不在列表里"
+                let links = self.preferences.experimentalSessionLinks
+                self.notice = target.map { HostApps.jumpBack(to: $0, openSessionLinks: links).notice } ?? "这个任务已不在列表里"
             }
         }
     }
