@@ -141,3 +141,95 @@ import Testing
         }
     }
 }
+
+/// 「近期已处理」 cards whose session is no longer read (Claude removes a session's registry file when it closes)
+/// keep the title, start time and id prefix this run saw, so they stay told apart; memory only, nothing is looked
+/// up for them. Real `ClaudeRegistryProbe` on a synthetic registry.
+extension CardHierarchyTests {
+    static let pair: [Int32] = [701, 702]
+
+    static func handledLines(_ engine: MonitorEngine, at seconds: TimeInterval, privacy: Bool = false) -> [[String]] {
+        let panel = PanelModel(snapshot: engine.snapshot, now: syntheticBase.addingTimeInterval(seconds), privacy: privacy,
+                               timeZone: PanelViewModelTests.utc)
+        return lines(panel.handled).sorted { $0[0] < $1[0] }
+    }
+
+    /// Two Claude desktop sessions in one folder, each through a 12 s turn into 「等你处理」.
+    static func waitingPair(names: [String?], store: StateStore? = nil) throws -> (MonitorEngine, SyntheticClaude) {
+        let claude = try SyntheticClaude()
+        for (pid, name) in zip(pair, names) {
+            try claude.write(pid: pid, status: "busy", at: 1, entrypoint: "claude-desktop", cwd: "/work/demo", name: name)
+        }
+        let engine = MonitorEngine(probes: ProbeSet(probes: [claude.probe(alive: Set(pair))]), store: store)
+        engine.poll(now: syntheticBase.addingTimeInterval(2))
+        for (pid, name) in zip(pair, names) {
+            try claude.write(pid: pid, status: "idle", at: 13, entrypoint: "claude-desktop", cwd: "/work/demo", name: name)
+        }
+        engine.poll(now: syntheticBase.addingTimeInterval(14))
+        #expect(engine.snapshot.attention.count == 2)
+        return (engine, claude)
+    }
+
+    /// The same, both marked handled at 15 s and polled once more while their sessions are still read.
+    static func handledPair(names: [String?], store: StateStore? = nil) throws -> (MonitorEngine, SyntheticClaude) {
+        let (engine, claude) = try waitingPair(names: names, store: store)
+        for entry in engine.snapshot.attention { engine.markHandled(id: entry.id, now: syntheticBase.addingTimeInterval(15)) }
+        engine.poll(now: syntheticBase.addingTimeInterval(16))
+        #expect(engine.snapshot.handled.count == 2)
+        return (engine, claude)
+    }
+
+    static let untitledPair = [["10:00 开始 · 000000（1）", "demo"], ["10:00 开始 · 000000（2）", "demo"]]
+
+    @Test func untitledHandledCardsStayToldApartAfterTheirSessionsClose() throws {
+        let (engine, claude) = try Self.handledPair(names: [nil, nil])
+        #expect(Self.handledLines(engine, at: 16) == Self.untitledPair)
+        for pid in Self.pair { try claude.remove(pid: pid) }
+        for seconds in [18.0, 20, 22] {
+            engine.poll(now: syntheticBase.addingTimeInterval(seconds))
+            #expect(Self.handledLines(engine, at: seconds) == Self.untitledPair, "poll at \(seconds) s")
+        }
+        #expect(Self.handledLines(engine, at: 22, privacy: true) == [["demo", ""], ["demo", ""]])
+        // What is kept goes with the cards: 「清空」 lets it go at the next poll.
+        let keys = engine.snapshot.handled.map(\.sessionKey)
+        #expect(keys.allSatisfy { engine.snapshot.labels[$0] != nil })
+        engine.clearHandled(now: syntheticBase.addingTimeInterval(23))
+        engine.poll(now: syntheticBase.addingTimeInterval(24))
+        #expect(keys.allSatisfy { engine.snapshot.labels[$0] == nil })
+    }
+
+    @Test func titledHandledCardsKeepTheirTitlesAfterTheirSessionsClose() throws {
+        let (engine, claude) = try Self.handledPair(names: ["Synthetic task one", "Synthetic task two"])
+        let titled = [["Synthetic task one", "demo"], ["Synthetic task two", "demo"]]
+        #expect(Self.handledLines(engine, at: 16) == titled)
+        for pid in Self.pair { try claude.remove(pid: pid) }
+        for seconds in [18.0, 20] {
+            engine.poll(now: syntheticBase.addingTimeInterval(seconds))
+            #expect(Self.handledLines(engine, at: seconds) == titled, "poll at \(seconds) s")
+        }
+        #expect(Self.handledLines(engine, at: 20, privacy: true) == [["demo", ""], ["demo", ""]])
+    }
+
+    /// Closed while still waiting: handled as 「会话已关闭」 at the poll that no longer reads them, ids kept.
+    @Test func cardsOfSessionsClosedWhileWaitingKeepTheirIds() throws {
+        let (engine, claude) = try Self.waitingPair(names: [nil, nil])
+        for pid in Self.pair { try claude.remove(pid: pid) }
+        for seconds in [16.0, 18, 20, 22] { engine.poll(now: syntheticBase.addingTimeInterval(seconds)) }
+        #expect(engine.snapshot.attention.isEmpty)
+        #expect(engine.snapshot.handled.map(\.handledBy) == [.sessionClosed, .sessionClosed])
+        #expect(Self.handledLines(engine, at: 22) == Self.untitledPair)
+    }
+
+    /// Known limitation (README): after the app restarts, a closed Claude session has nothing left to read, so its
+    /// handled card shows only the project. Nothing is saved to bring titles or ids back.
+    @Test func afterARestartAClosedSessionsHandledCardShowsItsProjectOnly() throws {
+        let store = temporaryStore()
+        let (engine, claude) = try Self.handledPair(names: [nil, "Synthetic task two"], store: store)
+        #expect(Self.handledLines(engine, at: 16) == [["Synthetic task two", "demo"], ["demo", ""]])
+        for pid in Self.pair { try claude.remove(pid: pid) }
+        let restarted = MonitorEngine(probes: ProbeSet(probes: [claude.probe(alive: [])]), store: store)
+        restarted.poll(now: syntheticBase.addingTimeInterval(30))
+        #expect(restarted.snapshot.handled.count == 2)
+        #expect(Self.handledLines(restarted, at: 30) == [["demo", ""], ["demo", ""]])
+    }
+}
