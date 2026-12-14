@@ -14,6 +14,7 @@ struct PanelView: View {
             switch model.page {
             case .tasks: tasks
             case .status: RuntimeStatusPage(runtimes: model.snapshot.runtimes) { model.page = .tasks }
+            case .settings: SettingsPage(model: model)
             }
         }
         .frame(width: 380, alignment: .top)
@@ -26,6 +27,8 @@ struct PanelView: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Agent 任务").font(.system(size: 14, weight: .semibold))
+                if model.preferences.privacyMode { Tag(text: "隐私模式", color: .gray) }
+                if model.isMuted { Tag(text: "已静音", color: .gray) }
                 Spacer()
                 Text("等你处理 \(panel.counts.attention) · 正在运行 \(panel.counts.running)")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -39,8 +42,13 @@ struct PanelView: View {
                 ScrollView { sections(panel).padding(14) }
             }
             Divider()
-            HStack {
+            if let notice = model.notice {
+                Text(notice).font(.system(size: 11)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 14).padding(.top, 8)
+            }
+            HStack(spacing: 14) {
                 Button("Runtime 状态") { model.page = .status }
+                Button("设置") { model.page = .settings }
                 Spacer()
                 Button("退出") { NSApp.terminate(nil) }
             }
@@ -58,18 +66,25 @@ struct PanelView: View {
                     if panel.attention.isEmpty { EmptyRow(text: "没有等你处理的任务") }
                     ForEach(panel.attention) { card in
                         AttentionCardView(card: card,
-                                          markHandled: { model.markHandled(card.id, by: .markedHandled) },
-                                          open: { model.markHandled(card.id, by: .openedCard) })
+                                          markHandled: { model.markHandled(card.id) },
+                                          open: { model.openCard(card.id) })
                     }
                 case .running:
                     SectionHeader(title: section.title, count: panel.running.count).padding(.top, 6)
                     if panel.running.isEmpty { EmptyRow(text: "没有正在运行的任务") }
-                    ForEach(panel.running) { RunningCardView(card: $0) }
+                    ForEach(panel.running) { card in RunningCardView(card: card, open: { model.openCard(card.id) }) }
                 case .handled:
-                    DisclosureHeader(title: section.title, count: panel.handled.count, expanded: $model.handledExpanded)
-                        .padding(.top, 6)
+                    HStack {
+                        DisclosureHeader(title: section.title, count: panel.handled.count, expanded: $model.handledExpanded)
+                        if model.handledExpanded && !panel.handled.isEmpty {
+                            Button("清空") { model.clearHandled() }.buttonStyle(LinkStyle())
+                        }
+                    }
+                    .padding(.top, 6)
                     if model.handledExpanded {
-                        if panel.handled.isEmpty { EmptyRow(text: "最近 24 小时没有已处理的任务") }
+                        if panel.handled.isEmpty {
+                            EmptyRow(text: "最近 \(Preferences.retentionLabel(model.preferences.handledRetentionHours))没有已处理的任务")
+                        }
                         ForEach(panel.handled) { HandledRow(card: $0) }
                     }
                 }
@@ -87,12 +102,16 @@ struct AttentionCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                RuntimeBadge(runtime: card.runtime, text: card.source)
-                Spacer()
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                CardHeadline(text: card.headline)
                 Button("标记已处理", action: markHandled).buttonStyle(SmallButtonStyle())
             }
-            Text(card.project).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+            HStack(spacing: 6) {
+                RuntimeBadge(runtime: card.runtime, text: card.source)
+                CardDetail(text: card.detail)
+                Spacer(minLength: 0)
+            }
+            CardSummary(text: card.summary)
             Text(card.statusText).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.reason(card.reason))
             if !card.subagentText.isEmpty {
                 Text(card.subagentText).font(.system(size: 12)).foregroundStyle(.secondary)
@@ -103,26 +122,32 @@ struct AttentionCardView: View {
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.reason(card.reason).opacity(0.45)))
         .contentShape(Rectangle())
         .onTapGesture(perform: open)
-        .help("点击卡片表示已看过，移到「近期已处理」")
+        .help("点击回到这个会话所在的应用（终端、编辑器或桌面端），并移到「近期已处理」")
     }
 }
 
 struct RunningCardView: View {
     let card: RunningCard
+    let open: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
+            CardHeadline(text: card.headline)
             HStack(spacing: 6) {
                 RuntimeBadge(runtime: card.runtime, text: card.source)
                 ForEach(card.badges, id: \.self) { Tag(text: $0, color: .gray) }
-                Spacer()
+                CardDetail(text: card.detail)
+                Spacer(minLength: 0)
             }
-            Text(card.project).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+            CardSummary(text: card.summary)
             Text(([card.runningText, card.lastActiveText] + (card.subagentText.isEmpty ? [] : [card.subagentText])).joined(separator: " · "))
                 .font(.system(size: 12)).foregroundStyle(.secondary)
         }
         .padding(10)
         .background(Palette.card, in: RoundedRectangle(cornerRadius: 8))
+        .contentShape(Rectangle())
+        .onTapGesture(perform: open)
+        .help("点击回到这个会话所在的应用（终端、编辑器或桌面端）")
     }
 }
 
@@ -130,11 +155,14 @@ struct HandledRow: View {
     let card: HandledCard
 
     var body: some View {
-        HStack(spacing: 6) {
-            Circle().fill(Palette.runtime(card.runtime)).frame(width: 6, height: 6)
-            Text(card.project).font(.system(size: 12)).lineLimit(1)
-            Spacer()
-            Text(card.statusText).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+        VStack(alignment: .leading, spacing: 3) {
+            CardHeadline(text: card.headline)
+            HStack(spacing: 6) {
+                Circle().fill(Palette.runtime(card.runtime)).frame(width: 6, height: 6)
+                Text(([card.detail, card.statusText].filter { !$0.isEmpty }).joined(separator: " · "))
+                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 0)
+            }
         }
         .padding(.horizontal, 10).padding(.vertical, 4)
     }
@@ -170,7 +198,7 @@ struct RuntimeStatusPage: View {
                 .padding(10)
                 .background(Palette.card, in: RoundedRectangle(cornerRadius: 8))
             }
-            Text("只读取各 runtime 自己的状态文件，不修改它们的配置，也不联网。")
+            Text("只读取各 runtime 自己的状态和会话标题，不读对话记录，不修改它们的配置，也不联网。")
                 .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .padding(14)
@@ -178,6 +206,41 @@ struct RuntimeStatusPage: View {
 }
 
 // MARK: - Small parts
+
+/// A card's first line, in the boldest type of the card: the session's title, else what tells it apart, else the
+/// project (`PanelCard.headline`). At most two lines, then an ellipsis, so a long title never stretches the card.
+struct CardHeadline: View {
+    let text: String
+
+    var body: some View {
+        Text(text).font(.system(size: 13, weight: .semibold)).monospacedDigit()
+            .lineLimit(2).truncationMode(.tail)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The project beside the runtime tags, smaller and fainter than the headline; nothing when the headline is the
+/// project. It gives way first when the row is short of room.
+struct CardDetail: View {
+    let text: String
+
+    var body: some View {
+        if !text.isEmpty {
+            Text(text).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                .layoutPriority(-1)
+        }
+    }
+}
+
+/// The latest step, when the source records one (demo data only); nothing in privacy mode.
+struct CardSummary: View {
+    let text: String
+
+    var body: some View {
+        if !text.isEmpty { Text(text).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1) }
+    }
+}
 
 struct SectionHeader: View {
     let title: String

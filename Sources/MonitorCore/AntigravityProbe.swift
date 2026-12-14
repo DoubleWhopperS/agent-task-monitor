@@ -2,8 +2,8 @@ import Foundation
 
 /// Reads Antigravity's `conversation_summaries.db` (IDE and CLI keep one each) plus `presence/*.lock`.
 ///
-/// Only status, timestamps, ids, workspace URIs and parent links are selected.
-/// Titles, previews and summaries are never queried.
+/// Only status, timestamps, ids, workspace URIs, parent links and the conversation title are selected.
+/// Previews and summaries are never queried. The title stays in memory (see `SessionObservation.title`).
 public final class AntigravityProbe: SessionProbe {
     public struct Root: Sendable {
         public var url: URL
@@ -29,6 +29,7 @@ public final class AntigravityProbe: SessionProbe {
         var killed: Bool
         var notFullyIdle: Bool
         var stepCount: Int
+        var title: String? = nil
     }
 
     public let roots: [Root]
@@ -44,7 +45,7 @@ public final class AntigravityProbe: SessionProbe {
 
     static let selectedColumns = [
         "conversation_id", "status", "source", "last_modified_time", "last_user_input_time",
-        "workspace_uris", "parent_conversation_id", "nesting_depth", "killed", "not_fully_idle", "step_count",
+        "workspace_uris", "parent_conversation_id", "nesting_depth", "killed", "not_fully_idle", "step_count", "title",
     ]
 
     public init(
@@ -123,7 +124,8 @@ public final class AntigravityProbe: SessionProbe {
                 statusUpdatedAt: row.lastModified,
                 lastUserInputAt: row.lastUserInput,
                 parentSessionID: (row.parentID?.isEmpty == false) ? row.parentID : nil,
-                isSubagent: row.nestingDepth > 0 || row.parentID?.isEmpty == false
+                isSubagent: row.nestingDepth > 0 || row.parentID?.isEmpty == false,
+                title: row.title
             )
         }
         let status: SourceStatus = servedFromCache ? .readLimited("database busy; showing the last successful read") : .ok
@@ -156,7 +158,8 @@ public final class AntigravityProbe: SessionProbe {
                 nestingDepth: Int(text("nesting_depth") ?? "") ?? 0,
                 killed: (text("killed") ?? "0") != "0",
                 notFullyIdle: (text("not_fully_idle") ?? "0") != "0",
-                stepCount: Int(text("step_count") ?? "") ?? 0
+                stepCount: Int(text("step_count") ?? "") ?? 0,
+                title: text("title").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
             )
         }
     }

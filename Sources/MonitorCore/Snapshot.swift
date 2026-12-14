@@ -27,7 +27,7 @@ public final class Redactor {
     }
 }
 
-/// A session with everything identifying removed: no id, no path, no title.
+/// A session with everything identifying removed: no id, no path, no title (only its length).
 public struct RedactedSession: Codable, Equatable, Sendable {
     public var alias: String
     public var runtime: String
@@ -45,6 +45,8 @@ public struct RedactedSession: Codable, Equatable, Sendable {
     public var turnStartedAt: String?
     /// Length of the finished turn by data-source timestamps (turn start → completion); only for `completed`.
     public var turnSeconds: Double?
+    /// Characters in the session's title; nil without one. The title itself is never output.
+    public var titleLength: Int?
 }
 
 public struct SourceSummary: Codable, Equatable, Sendable {
@@ -84,6 +86,28 @@ public final class ProbeSet {
 
     public func results() -> [ProbeResult] {
         probes.flatMap { $0.observe() }
+    }
+
+    /// Sessions of `runtime` in folder `cwd` that a running process could still host, from every source.
+    public func sessions(_ runtime: Runtime, inFolder cwd: String) -> [String: Date] {
+        probes.reduce(into: [:]) { all, probe in
+            all.merge(probe.sessions(runtime, inFolder: cwd)) { max($0, $1) }
+        }
+    }
+
+    /// Labels of these sessions from every source of their runtime.
+    public func labels(_ runtime: Runtime, sessionKeys: Set<String>) -> [String: SessionLabel] {
+        probes.reduce(into: [:]) { all, probe in
+            all.merge(probe.labels(runtime, sessionKeys: sessionKeys)) { first, _ in first }
+        }
+    }
+
+    /// Where a session is, from the first source of its runtime that knows it.
+    public func locate(_ runtime: Runtime, sessionKey: String) -> SessionLocation? {
+        for probe in probes {
+            if let location = probe.locate(runtime, sessionKey: sessionKey) { return location }
+        }
+        return nil
     }
 
     /// - Parameters:
@@ -126,7 +150,8 @@ public final class ProbeSet {
                     statusUpdatedAt: session.statusUpdatedAt.map(isoString),
                     lastUserInputAt: session.lastUserInputAt.map(isoString),
                     turnStartedAt: session.turnStartedAt.map(isoString),
-                    turnSeconds: turnSeconds(session)
+                    turnSeconds: turnSeconds(session),
+                    titleLength: session.title?.count
                 ))
             }
         }

@@ -4,6 +4,8 @@ import Foundation
 ///
 /// Only lifecycle lines are decoded (`session_meta` and a handful of `event_msg` types).
 /// Message bodies are skipped and never stored. Files are read incrementally between polls.
+/// Session titles come from `session_index.jsonl` next to the sessions folder (`id` and `thread_name`; the
+/// last line of an id wins). `codex exec` runs and subthreads are not in it.
 public final class CodexRolloutProbe: SessionProbe {
     struct Summary: Equatable {
         var id: String?
@@ -31,10 +33,17 @@ public final class CodexRolloutProbe: SessionProbe {
     }
 
     public let root: URL
+    /// `session_index.jsonl`; read again only when its size or modification time changes.
+    public let index: URL
     public let maxAge: TimeInterval
     private let processes: ProcessInspecting
     private let now: () -> Date
     private var cache: [String: Cached] = [:]
+    /// `session_meta` lines of rollouts read for a click (`locate`, `sessions(inFolder:)`); a rollout's first
+    /// line never changes.
+    private var firstLines: [String: Summary] = [:]
+    /// Titles by session id from `index`, with the size and modification time they were read at. Memory only.
+    private var titles: (size: UInt64, modified: Date, byID: [String: String])?
 
     /// Event types that mean the agent is blocked on the user.
     static let waitingEventTypes: Set<String> = [
@@ -43,13 +52,16 @@ public final class CodexRolloutProbe: SessionProbe {
     ]
     static let lifecycleTypes: Set<String> = ["task_started", "task_complete", "turn_aborted"]
 
+    /// - Parameter index: defaults to `session_index.jsonl` in the folder that holds `root`.
     public init(
         root: URL = DefaultRoots.codexSessions,
+        index: URL? = nil,
         maxAge: TimeInterval = 48 * 3600,
         processes: ProcessInspecting = LiveProcessTable(),
         now: @escaping () -> Date = Date.init
     ) {
         self.root = root
+        self.index = index ?? root.deletingLastPathComponent().appendingPathComponent("session_index.jsonl")
         self.maxAge = maxAge
         self.processes = processes
         self.now = now
@@ -66,6 +78,9 @@ public final class CodexRolloutProbe: SessionProbe {
         var unreadable = 0
         var seen = 0
         let codexProcesses = processes.processes(matching: { $0 == "codex" || $0.hasPrefix("codex-") })
+        // The desktop app hosts all its sessions in one process: they are alive while the app runs.
+        let desktopRunning = !(HostLocator.sessionApps(.codex, .desktop, in: processes) ?? []).isEmpty
+        let titles = readTitles()
         let files = rolloutFiles()
         let present = Set(files.map(\.path))
         cache = cache.filter { present.contains($0.key) }
@@ -79,7 +94,12 @@ public final class CodexRolloutProbe: SessionProbe {
                 continue
             }
             let entry = Self.entry(source: summary.sourceRaw, originator: summary.originator)
-            let alive: Bool? = (entry == .gui) ? nil : summary.cwd.map { Self.hasOwner(summary, cwd: $0, among: codexProcesses) }
+            let alive: Bool?
+            switch entry {
+            case .desktop: alive = desktopRunning
+            case .gui: alive = nil
+            default: alive = summary.cwd.map { Self.hasOwner(summary, cwd: $0, among: codexProcesses) }
+            }
             sessions.append(SessionObservation(
                 runtime: .codex,
                 entry: entry,
@@ -95,11 +115,131 @@ public final class CodexRolloutProbe: SessionProbe {
                 parentSessionID: summary.parentID,
                 isSubagent: summary.isSubagent,
                 turnStartedAt: summary.turnStartedAt,
-                turnEndedAt: ["task_complete", "turn_aborted"].contains(summary.lastLifecycle ?? "") ? summary.lastLifecycleAt : nil
+                turnEndedAt: ["task_complete", "turn_aborted"].contains(summary.lastLifecycle ?? "") ? summary.lastLifecycleAt : nil,
+                title: titles[id]
             ))
         }
         let status: SourceStatus = (seen > 0 && unreadable == seen) ? .readLimited("rollout format not recognised") : .ok
         return [ProbeResult(runtime: .codex, source: source, status: status, sessions: sessions)]
+    }
+
+    /// A session's place from its rollout, whatever its age: the `session_meta` line gives the id and the
+    /// working directory. Used for a click on a card whose session the monitor no longer has in memory
+    /// (after a restart, or idle beyond `maxAge`). A rollout is named after its session id, so only the
+    /// matching file is opened, and only its first line is read when it is not in the cache.
+    public func locate(_ runtime: Runtime, sessionKey key: String) -> SessionLocation? {
+        guard runtime == .codex else { return nil }
+        for file in rolloutFiles() {
+            let name = file.deletingPathExtension().lastPathComponent
+            guard name.count > 36, sessionKey(runtime: .codex, sessionID: String(name.suffix(36))) == key,
+                  let summary = known(file), let id = summary.id,
+                  sessionKey(runtime: .codex, sessionID: id) == key else { continue }
+            let modified = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
+            let activity = [summary.startedAt, summary.lastLifecycleAt, summary.lastUserInputAt, modified].compactMap { $0 }.max()
+            return SessionLocation(runtime: .codex, sessionID: id, cwd: summary.cwd, pid: nil, lastActivityAt: activity,
+                                   entry: Self.entry(source: summary.sourceRaw, originator: summary.originator))
+        }
+        return nil
+    }
+
+    /// Every Codex session in folder `cwd` whose rollout was written to after the oldest `codex` process now
+    /// running there started: those processes may host it, wherever it is relative to the read window (an
+    /// idle session's rollout can be days old while its CLI still runs). Used for a click, so that a card is
+    /// matched to a process only when the folder's other sessions are known. Only the first line of
+    /// rollouts in that time span is read (and kept); none when no `codex` runs in the folder.
+    public func sessions(_ runtime: Runtime, inFolder cwd: String) -> [String: Date] {
+        guard runtime == .codex else { return [:] }
+        let folder = canonicalPath(cwd)
+        let running = processes.processes(matching: { $0 == "codex" || $0.hasPrefix("codex-") })
+            .filter { $0.cwd.map(canonicalPath) == folder }
+        guard !running.isEmpty else { return [:] }
+        // A process without a start time could host any session.
+        let since = running.map { $0.startedAt ?? .distantPast }.min()!.addingTimeInterval(-1)
+        var found: [String: Date] = [:]
+        // The same folder can be recorded under another path (a symbolic link, `/var` for `/private/var`):
+        // every recorded path is resolved, once per distinct path.
+        var resolved: [String: String] = [:]
+        for file in rolloutFiles() {
+            guard let modified = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date,
+                  modified >= since, let summary = known(file), let id = summary.id, !summary.isSubagent,
+                  let sessionCWD = summary.cwd else { continue }
+            if resolved[sessionCWD] == nil { resolved[sessionCWD] = canonicalPath(sessionCWD) }
+            guard resolved[sessionCWD] == folder else { continue }
+            found[sessionKey(runtime: .codex, sessionID: id)] =
+                [summary.startedAt, summary.lastLifecycleAt, summary.lastUserInputAt, modified].compactMap { $0 }.max()
+        }
+        return found
+    }
+
+    /// Labels of sessions found by their rollout's file name, from its first line (`session_meta`: id and start)
+    /// and the title index; one walk of the sessions folder for all keys.
+    public func labels(_ runtime: Runtime, sessionKeys keys: Set<String>) -> [String: SessionLabel] {
+        guard runtime == .codex, !keys.isEmpty else { return [:] }
+        let titles = readTitles()
+        var found: [String: SessionLabel] = [:]
+        for file in rolloutFiles() {
+            let name = file.deletingPathExtension().lastPathComponent
+            guard name.count > 36 else { continue }
+            let key = sessionKey(runtime: .codex, sessionID: String(name.suffix(36)))
+            guard keys.contains(key), found[key] == nil, let summary = known(file), let id = summary.id,
+                  sessionKey(runtime: .codex, sessionID: id) == key else { continue }
+            found[key] = SessionLabel(title: titles[id], sessionID: id, startedAt: summary.startedAt)
+        }
+        return found
+    }
+
+    /// Titles by session id. A missing or unreadable index gives none; a line that does not parse is skipped.
+    private func readTitles() -> [String: String] {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: index.path),
+              let size = (attributes[.size] as? NSNumber)?.uint64Value,
+              let modified = attributes[.modificationDate] as? Date else {
+            titles = nil
+            return [:]
+        }
+        if let titles, titles.size == size, titles.modified == modified { return titles.byID }
+        guard let data = try? Data(contentsOf: index) else { return titles?.byID ?? [:] }
+        let byID = Self.titles(fromIndex: data)
+        titles = (size, modified, byID)
+        return byID
+    }
+
+    /// `id` → `thread_name` from the lines of `session_index.jsonl` that parse as a whole JSON object (a last
+    /// line still being written does not, and is skipped); a later line of an id replaces an earlier one, and an
+    /// empty name removes the title.
+    static func titles(fromIndex data: Data) -> [String: String] {
+        var byID: [String: String] = [:]
+        for line in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
+            guard let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  let id = object["id"] as? String else { continue }
+            let name = (object["thread_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            byID[id] = name.isEmpty ? nil : name
+        }
+        return byID
+    }
+
+    /// What the probe knows of a rollout: the poll's summary, otherwise its first line (read once).
+    private func known(_ file: URL) -> Summary? {
+        if let summary = cache[file.path]?.summary ?? firstLines[file.path] { return summary }
+        let summary = Self.meta(of: file)
+        firstLines[file.path] = summary
+        return summary
+    }
+
+    /// The `session_meta` (first) line of a rollout.
+    static func meta(of file: URL) -> Summary? {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        var data = Data()
+        while data.count < 4 << 20, let chunk = try? handle.read(upToCount: 64 << 10), !chunk.isEmpty {
+            if let newline = chunk.firstIndex(of: 0x0A) {
+                data.append(chunk[chunk.startIndex..<newline])
+                var summary = Summary()
+                fold(line: data, into: &summary)
+                return summary
+            }
+            data.append(chunk)
+        }
+        return nil
     }
 
     /// Rollouts do not record a pid and are not kept open, so a session is attributed to a live `codex`
@@ -137,12 +277,14 @@ public final class CodexRolloutProbe: SessionProbe {
     public static func entry(source: String, originator: String?) -> Entry {
         switch source {
         case "cli": return .cli
-        case "vscode": return .gui
+        // The desktop app records its sessions with the editor extension's source; its originator tells them apart.
+        case "vscode": return originator == "Codex Desktop" ? .desktop : .gui
         case "exec", "mcp", "app_server": return .hosted
         default:
             switch originator {
             case "codex_cli_rs"?: return .cli
-            case "Codex Desktop"?, "codex_vscode"?: return .gui
+            case "Codex Desktop"?: return .desktop
+            case "codex_vscode"?: return .gui
             case "codex_exec"?: return .hosted
             default: return .unknown
             }

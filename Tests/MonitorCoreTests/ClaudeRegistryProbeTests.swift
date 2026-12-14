@@ -33,7 +33,7 @@ import Testing
     @Test func mapsEntrypoints() {
         let sessions = observe().sessions
         #expect(sessions.session(uuid(101))?.entry == .cli)
-        #expect(sessions.session(uuid(103))?.entry == .gui)
+        #expect(sessions.session(uuid(103))?.entry == .desktop) // PLAN v3 C3: the desktop app is its own entry
         #expect(sessions.session(uuid(105))?.entry == .hosted)
     }
 

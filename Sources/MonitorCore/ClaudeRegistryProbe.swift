@@ -2,7 +2,9 @@ import Foundation
 
 /// Reads Claude Code's per-process session registry (`~/.claude/sessions/<pid>.json`).
 ///
-/// Only the registry is read. Conversation transcripts are never opened.
+/// Only the registry is read. Conversation transcripts are never opened. A session's title is the registry's
+/// `name` (the desktop app keeps it in step with the title it shows), unless `nameSource` says the name was
+/// derived from the folder (`derived`), which tells sessions apart no better than the folder does.
 public final class ClaudeRegistryProbe: SessionProbe {
     /// Shape of one registry file. Every field is optional so format drift degrades instead of failing.
     struct Record: Decodable {
@@ -16,6 +18,18 @@ public final class ClaudeRegistryProbe: SessionProbe {
         var status: String?
         var statusUpdatedAt: Double?
         var updatedAt: Double?
+        // Only for the title and the experimental link: a value of another type is dropped, not the record.
+        var name: LenientString?
+        var nameSource: LenientString?
+        var hostSessionId: LenientString?
+    }
+
+    /// A string field that reads as nil when it holds another type, so the record still decodes.
+    struct LenientString: Decodable {
+        let value: String?
+        init(from decoder: Decoder) throws {
+            value = try? decoder.singleValueContainer().decode(String.self)
+        }
     }
 
     public let root: URL
@@ -125,14 +139,24 @@ public final class ClaudeRegistryProbe: SessionProbe {
             parentSessionID: nil,
             isSubagent: false,
             // Back to idle is recorded with its time; a busy entry whose process is gone has no end record.
-            turnEndedAt: state == .completed ? statusAt : nil
+            turnEndedAt: state == .completed ? statusAt : nil,
+            pid: pid,
+            title: title(name: record.name?.value, source: record.nameSource?.value),
+            hostSessionID: record.hostSessionId?.value.flatMap { $0.isEmpty ? nil : $0 }
         )
+    }
+
+    /// The registry's `name` as a title: none when it is empty or derived from the folder.
+    static func title(name: String?, source: String?) -> String? {
+        guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty, source != "derived" else { return nil }
+        return name
     }
 
     public static func entry(for entrypoint: String?) -> Entry {
         switch entrypoint {
         case "cli": return .cli
-        case "claude-desktop", "claude-vscode", "claude-jetbrains": return .gui
+        case "claude-desktop": return .desktop
+        case "claude-vscode", "claude-jetbrains": return .gui
         case let value? where value.hasPrefix("sdk"): return .hosted
         default: return .unknown
         }

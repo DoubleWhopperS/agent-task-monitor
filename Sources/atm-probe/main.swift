@@ -2,7 +2,7 @@ import Foundation
 import MonitorCore
 
 // atm-probe: read-only probes for local agent runtimes.
-// Output never contains session ids, paths, titles or message text.
+// Output never contains session ids, paths, titles or message text; a title shows as its length.
 
 let usage = """
 usage:
@@ -137,7 +137,8 @@ func snapshot(_ options: Options) {
     for session in report.sessions {
         let alive = session.alive.map { $0 ? "alive" : "gone" } ?? "alive?"
         let parent = session.parent.map { " parent=\($0)" } ?? ""
-        print("  \(session.alias) \(session.runtime)/\(session.entry) state=\(session.state) raw=\(session.raw) \(alive)\(session.subagent ? " subagent" : "")\(parent)")
+        let title = session.titleLength.map { " title=\($0)chars" } ?? " title=-"
+        print("  \(session.alias) \(session.runtime)/\(session.entry) state=\(session.state) raw=\(session.raw) \(alive)\(session.subagent ? " subagent" : "")\(parent)\(title)")
     }
 }
 
@@ -158,6 +159,7 @@ struct WatchEvent: Encodable {
     var lastUserInputAt: String?
     var turnStartedAt: String?
     var turnSeconds: Double?
+    var titleLength: Int?
 }
 
 func watch(_ options: Options) {
@@ -173,7 +175,7 @@ func watch(_ options: Options) {
             alias: session.alias, runtime: session.runtime, entry: session.entry, entryRaw: session.entryRaw,
             state: session.state, raw: session.raw, alive: session.alive, subagent: session.subagent,
             parent: session.parent, statusUpdatedAt: session.statusUpdatedAt, lastUserInputAt: session.lastUserInputAt,
-            turnStartedAt: session.turnStartedAt, turnSeconds: session.turnSeconds
+            turnStartedAt: session.turnStartedAt, turnSeconds: session.turnSeconds, titleLength: session.titleLength
         ), pretty: false)
     }
     while Date().timeIntervalSince(start) < options.duration {
@@ -185,7 +187,8 @@ func watch(_ options: Options) {
             current[key] = session
             if let previous = last[key] {
                 if previous.state != session.state || previous.raw != session.raw || previous.alive != session.alive
-                    || previous.lastUserInputAt != session.lastUserInputAt || previous.parent != session.parent {
+                    || previous.lastUserInputAt != session.lastUserInputAt || previous.parent != session.parent
+                    || previous.titleLength != session.titleLength {
                     emit("change", session, at: now)
                 }
             } else {
@@ -264,7 +267,11 @@ func dumpState(_ options: Options) {
             StateRunning(runtime: $0.runtime.rawValue, source: $0.entry.rawValue, level: $0.level.rawValue, state: $0.state.rawValue,
                          since: isoString($0.since), subagents: $0.subagents)
         },
-        handled: entries.filter { !$0.isOpen }.sorted { ($0.handledAt ?? .distantPast) < ($1.handledAt ?? .distantPast) }.map(describe),
+        // What 「近期已处理」 shows: the ledger also keeps cleared and older handled entries, to stop the same
+        // turn or prompt from entering twice.
+        handled: AttentionLedger.shownHandled(entries, clearedAt: store.loadLedgerClearedAt(), now: Date(),
+                                              retention: store.loadPreferences().handledRetention)
+            .sorted { ($0.handledAt ?? .distantPast) < ($1.handledAt ?? .distantPast) }.map(describe),
         runtimes: (snapshot?.runtimes ?? []).map {
             StateRuntime(runtime: $0.runtime.rawValue, connection: $0.connection.rawValue, readLimited: $0.readLimited,
                          waiting: $0.waiting.rawValue, sessions: $0.sessions)

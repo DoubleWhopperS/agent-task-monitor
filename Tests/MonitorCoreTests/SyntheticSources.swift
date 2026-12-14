@@ -21,23 +21,40 @@ final class SwitchableProcesses: ProcessInspecting, @unchecked Sendable {
 /// 2026-01-15T10:00:00Z, the day of the synthetic data.
 let syntheticBase = Date(timeIntervalSince1970: 1_768_471_200)
 
-/// A synthetic Codex sessions directory with one CLI rollout, written event by event, and a live `codex`
-/// process in the session's folder. Only type names and timestamps, as the probe reads them.
+/// A synthetic Codex home (`sessions/` and `session_index.jsonl`) with one rollout, written event by event.
+/// A CLI session has a live `codex` process in its folder; a desktop session (`desktop: true`, as the Codex
+/// app records it) has the desktop app running. Only type names and timestamps, as the probe reads them.
 struct SyntheticCodex {
     static let cwd = "/work/synthetic-codex"
     let root: URL
     let file: URL
     let processes: SwitchableProcesses
+    /// `session_index.jsonl` next to `root`.
+    var index: URL { root.deletingLastPathComponent().appendingPathComponent("session_index.jsonl") }
 
-    init(id: Int = 901) throws {
-        root = FileManager.default.temporaryDirectory.appendingPathComponent("atm-codex-\(UUID().uuidString)")
+    /// `cwd`: the session's working directory (default `SyntheticCodex.cwd`), also its CLI process's.
+    init(id: Int = 901, cwd: String = SyntheticCodex.cwd, desktop: Bool = false) throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("atm-codex-\(UUID().uuidString)/sessions")
         let day = root.appendingPathComponent("2026/01/15")
         try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
         file = day.appendingPathComponent("rollout-2026-01-15T10-00-00-\(uuid(id)).jsonl")
         try Data().write(to: file)
-        processes = SwitchableProcesses([ProcessRecord(pid: 4242, name: "codex", cwd: Self.cwd, startedAt: syntheticBase.addingTimeInterval(-60))])
+        processes = SwitchableProcesses([desktop
+            ? ProcessRecord(pid: 4343, name: "ChatGPT", cwd: "/", startedAt: syntheticBase.addingTimeInterval(-600),
+                            bundleID: HostLocator.codexDesktopBundleID)
+            : ProcessRecord(pid: 4242, name: "codex", cwd: cwd, startedAt: syntheticBase.addingTimeInterval(-60))])
+        let origin = desktop ? "\"originator\":\"Codex Desktop\",\"source\":\"vscode\"" : "\"originator\":\"codex_cli_rs\",\"source\":\"cli\""
         try write("session_meta", at: 0,
-                  payload: "{\"id\":\"\(uuid(id))\",\"timestamp\":\"\(Self.stamp(0))\",\"cwd\":\"\(Self.cwd)\",\"originator\":\"codex_cli_rs\",\"source\":\"cli\"}")
+                  payload: "{\"id\":\"\(uuid(id))\",\"timestamp\":\"\(Self.stamp(0))\",\"cwd\":\"\(cwd)\",\(origin)}")
+    }
+
+    /// Appends a line to `session_index.jsonl`, as Codex does when it names or renames a thread.
+    func name(_ id: Int, _ name: String) throws {
+        if !FileManager.default.fileExists(atPath: index.path) { try Data().write(to: index) }
+        let handle = try FileHandle(forWritingTo: index)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("{\"id\":\"\(uuid(id))\",\"thread_name\":\"\(name)\",\"updated_at\":\"\(Self.stamp(1))\"}\n".utf8))
     }
 
     /// Appends an `event_msg` of `type` at `seconds` after `syntheticBase`.
@@ -64,7 +81,7 @@ struct SyntheticCodex {
     static func stamp(_ seconds: TimeInterval) -> String { isoString(syntheticBase.addingTimeInterval(seconds)) }
 }
 
-/// A synthetic Claude Code session registry: one `<pid>.json` per CLI session.
+/// A synthetic Claude Code session registry: one `<pid>.json` per session (CLI unless `entrypoint` says otherwise).
 struct SyntheticClaude {
     let root: URL
 
@@ -73,11 +90,19 @@ struct SyntheticClaude {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     }
 
-    func write(pid: Int32, status: String, at seconds: TimeInterval) throws {
+    /// `cwd` defaults to a folder of its own per pid; `name`, `nameSource` and `hostSessionId` are written only when
+    /// given. `raw` is appended to the object as it is (e.g. `,"name":42`).
+    func write(pid: Int32, status: String, at seconds: TimeInterval, entrypoint: String = "cli", cwd: String? = nil,
+               name: String? = nil, nameSource: String? = nil, hostSessionId: String? = nil, raw: String = "") throws {
         let started = Int(syntheticBase.timeIntervalSince1970 * 1000)
         let changed = Int(syntheticBase.addingTimeInterval(seconds).timeIntervalSince1970 * 1000)
-        let json = "{\"pid\":\(pid),\"sessionId\":\"\(uuid(Int(pid)))\",\"cwd\":\"/work/synthetic-claude-\(pid)\",\"startedAt\":\(started),"
-            + "\"kind\":\"interactive\",\"entrypoint\":\"cli\",\"status\":\"\(status)\",\"statusUpdatedAt\":\(changed),\"updatedAt\":\(changed)}"
+        var extra = ""
+        if let name { extra += ",\"name\":\"\(name)\"" }
+        if let nameSource { extra += ",\"nameSource\":\"\(nameSource)\"" }
+        if let hostSessionId { extra += ",\"hostSessionId\":\"\(hostSessionId)\"" }
+        extra += raw
+        let json = "{\"pid\":\(pid),\"sessionId\":\"\(uuid(Int(pid)))\",\"cwd\":\"\(cwd ?? "/work/synthetic-claude-\(pid)")\",\"startedAt\":\(started),"
+            + "\"kind\":\"interactive\",\"entrypoint\":\"\(entrypoint)\",\"status\":\"\(status)\",\"statusUpdatedAt\":\(changed),\"updatedAt\":\(changed)\(extra)}"
         try Data(json.utf8).write(to: file(pid))
     }
 

@@ -1,15 +1,17 @@
-# 数据源支持矩阵（M1，按 PLAN v2 口径）
+# 数据源支持矩阵（M1，按 PLAN v2 口径；桌面端按 PLAN v3 更新）
 
 实测日期：M1 首轮 2026-12-11 至 12-12；返工复测（PLAN v2）2026-12-13。机器：一台 macOS 27.2 的 Mac。
 被测版本：Claude Code `2.1.346`（返工复测；M1 首轮为 `2.1.319`），Codex CLI `0.167.0`，Antigravity CLI（`agy`）`1.5.29`（只有 M1 首轮的记录）。
 
 ## 结论
 
-| Runtime | CLI 入口等级 | GUI 入口等级 | 「等待确认/输入」能否识别 |
-| :-- | :-- | :-- | :-- |
-| Claude Code | **完整支持** | 未验证（按「仅基础监测」显示） | CLI：能（`status=waiting`，0.28 s） |
-| Codex | **完整支持** | 未验证（按「仅基础监测」显示） | CLI：不能（审批请求不写入 rollout） |
-| Antigravity | **仅基础监测** | 未验证（按「仅基础监测」显示） | 未验证 |
+| Runtime | CLI 入口等级 | 桌面端等级 | IDE 插件等级 | 「等待确认/输入」能否识别 |
+| :-- | :-- | :-- | :-- | :-- |
+| Claude Code | **完整支持** | **完整支持**：数据源已核对，端到端未验证 | 未验证（按「仅基础监测」显示） | CLI：能（`status=waiting`，0.28 s）；桌面端未验证 |
+| Codex | **完整支持** | **完整支持**：数据源已核对，端到端未验证 | 未验证（按「仅基础监测」显示） | CLI：不能（审批请求不写入 rollout）；桌面端未验证 |
+| Antigravity | **仅基础监测** | — | 未验证（IDE，按「仅基础监测」显示） | 未验证 |
+
+桌面端的等级来自 PLAN v3 C3-A，依据是对数据源的只读核对，见下面「桌面端（PLAN v3）」一节；端到端由用户清单 U1–U7 验证，清单完成前一直写「端到端未验证」。
 
 等级口径（PLAN v2 改动 1）：一个入口的 3a「已完成」、3b「运行中」、3d「进程在运行中消失」、3e「你回到会话」四项都实测达标（≤ 5 s），才评「完整支持」；3c、3f 只记录，不影响等级。能读到活跃状态但四项有缺，评「仅基础监测」；都读不到，评「暂不支持」。Antigravity 在返工中不做新的实测，等级最高到「仅基础监测」。
 
@@ -27,39 +29,70 @@
 | 3e | 你回到会话 | 完成后在同一进程里再次提交（按下回车）→ 离开 `completed` | 0.50 s，变为 `running/busy`[^c1] | 0.21 s，变为 `running/task_started`[^x1] | ≤ 5 s，两者达标 |
 | 3f | 手动中止 | 在运行画面按 Esc → 离开 `running`；记录探测器报的状态 | 0.13 s，报 `completed/idle`：**中止显示为已完成**[^c2] | 0.10 s，报 `aborted/turn_aborted`[^x2] | ≤ 5 s；只记录 |
 
+## 桌面端（PLAN v3）
+
+入口：Claude 桌面端是注册表里 `entrypoint=claude-desktop` 的会话；Codex 桌面端是 rollout 里 `source=vscode` 且 `originator=Codex Desktop` 的会话（同为 `source=vscode` 的 IDE 插件仍按仅基础监测）。两者走与 CLI 相同的状态机。
+
+| 核对项 | 结果 | 来源 |
+| :-- | :-- | :-- |
+| Claude 注册表的 `name` 是否就是桌面端标题 | 是：6 个在线的桌面端会话逐个比对，6 个相同（其中 1 个 `nameSource=user`，其余没有 `nameSource`） | SuperPlanner 勘察 |
+| 桌面端一轮结束是否写 `idle` 和 `statusUpdatedAt` | 写；状态切换的延迟未验证 | SuperPlanner 勘察 |
+| 平台代跑的 CLI 会话的 `name` | `nameSource=derived`，目录名加序号，不当标题 | SuperPlanner 勘察；Executor 复核字段（只看枚举值和长度） |
+| 终端里手动开的 `claude` 的 `name`、`nameSource` | **未验证**：没有在线样本，本轮也没有跑 CLI 批次；预计同为 `derived` | — |
+| Codex 桌面端 rollout | 与 CLI 同一格式；`session_index.jsonl` 里有桌面端和终端会话的 `thread_name`，`codex exec` 不在 | SuperPlanner 勘察；Executor 复核字段 |
+| Codex 桌面端的进程 | 所有会话由 ChatGPT 应用（bundle `com.openai.codex`）承载，存活按「bundle 为 `com.openai.codex` 的应用进程在不在」判断（同名的 ChatGPT 聊天应用不算） | Executor 只读查看进程表 |
+| 桌面端「进程在运行中消失」 | 只用合成数据测试（`StateMachineTests`），不在真机上实测：强退应用会打断其他会话 | PLAN v3 C3 |
+| `claude://code/continue?session=…` | Claude 应用注册了这条路由，实际效果未验证；做成默认关闭的实验开关 | PLAN v3 C4 |
+
+### 用户清单 U1–U7
+
+由用户在真机上操作，`atm-probe watch` 同时记录。每项只记「通过 / 不通过 / 未做」。
+
+| 编号 | 内容 | 是否必过 | 结果 |
+| :-- | :-- | :-- | :-- |
+| U1 | Claude 桌面端会话 A 跑一轮至少 10 秒的任务（不足 10 秒就换更长的任务重试）：卡片带标题出现在「正在运行」；回复后 5 秒内进入「等你处理」并弹出通知 | 必过 | 未做 |
+| U2 | 点一张 Claude 桌面端卡片：Claude 应用切到前台 | 不必过 | 未做 |
+| U3 | A 在「等你处理」时，回到 A 里发一句话：A 的卡片 5 秒内消失 | 必过 | 未做 |
+| U4 | 同一目录的会话 A、B 各跑一轮主题不同、至少 10 秒的任务，两张卡片同时在「等你处理」：靠标题能分清 | 必过 | 未做 |
+| U5 | 打开实验开关后点卡片：是否落到那个会话，有没有多出新会话 | 不必过 | 未做 |
+| U6 | Codex 桌面端重复 U1–U3 | 不必过；不通过则 Codex 桌面端退回仅基础监测 | 未做 |
+| U7 | 让桌面端弹一次权限确认：卡片是否显示「等待确认」 | 只记录 | 未做 |
+
+U1 或 U3 不通过时，Claude 桌面端退回「仅基础监测」。
+
 ## 矩阵
 
-每格取值只有四种：实测可读 / 需改配置 / 不可读 / 未验证。
+每格取值只有四种：实测可读 / 需改配置 / 不可读 / 未验证。桌面端各格在用户清单完成前写「数据源已核对，端到端未验证」。
 
 ### Claude Code
 
-数据源：`~/.claude/sessions/<pid>.json` 会话注册表（只读）。不读 transcript。
+数据源：`~/.claude/sessions/<pid>.json` 会话注册表（只读）。不读 transcript。标题取 `name`（`nameSource=derived` 时不用）。
 
-| 信号 | CLI（终端 `claude`，`entrypoint=cli`） | GUI（Claude 桌面端，`entrypoint=claude-desktop`） |
+| 信号 | CLI（终端 `claude`，`entrypoint=cli`） | 桌面端（Claude 应用，`entrypoint=claude-desktop`） |
 | :-- | :-- | :-- |
-| 运行中 | 实测可读：`status=busy`。数据源写下后 0.12 / 0.49 s 报出（首轮 / 后续轮）。[^c1] | 未验证[^g] |
-| 已完成 | 实测可读：`busy → idle`。回复出现后 0.09 / 0.51 s。[^c1] | 未验证[^g] |
-| 等待确认/输入 | 实测可读：`status=waiting`。审批框出现后 0.28 s。[^c4] | 未验证[^g] |
-| 异常中断 | 实测可读：进程在运行中被杀，注册表残留 `busy` 且进程已不在，0.08 s 判为中止。手动中止（Esc）写回 `idle`，显示为已完成（3f）。[^c3][^c2] | 未验证[^g] |
-| 你回到会话 | 实测可读：完成后在同一进程再次提交，`idle → busy`，0.50 s。[^c1] | 未验证[^g] |
-| 子会话归属 | 不可读：子代理在同一进程里后台运行，注册表没有独立条目，也没有父子字段（M1 首轮记录）。[^m1c] | 未验证[^g] |
+| 运行中 | 实测可读：`status=busy`。数据源写下后 0.12 / 0.49 s 报出（首轮 / 后续轮）。[^c1] | 数据源已核对，端到端未验证[^v3] |
+| 已完成 | 实测可读：`busy → idle`。回复出现后 0.09 / 0.51 s。[^c1] | 数据源已核对，端到端未验证[^v3] |
+| 等待确认/输入 | 实测可读：`status=waiting`。审批框出现后 0.28 s。[^c4] | 未验证（U7 只记录）[^v3] |
+| 异常中断 | 实测可读：进程在运行中被杀，注册表残留 `busy` 且进程已不在，0.08 s 判为中止。手动中止（Esc）写回 `idle`，显示为已完成（3f）。[^c3][^c2] | 数据源已核对，端到端未验证[^v3] |
+| 你回到会话 | 实测可读：完成后在同一进程再次提交，`idle → busy`，0.50 s。[^c1] | 数据源已核对，端到端未验证[^v3] |
+| 子会话归属 | 不可读：子代理在同一进程里后台运行，注册表没有独立条目，也没有父子字段（M1 首轮记录）。[^m1c] | 未验证 |
 
 ### Codex
 
-数据源：`sessions/YYYY/MM/DD/rollout-*.jsonl`，只解析 `session_meta` 和 `task_started` / `task_complete` / `turn_aborted` / `user_message` 等事件的类型与时间戳，不保存消息内容。返工复测在隔离的 `CODEX_HOME` 里进行，探测器读的是该目录下的 `sessions`。
+数据源：`sessions/YYYY/MM/DD/rollout-*.jsonl`，只解析 `session_meta` 和 `task_started` / `task_complete` / `turn_aborted` / `user_message` 等事件的类型与时间戳，不保存消息内容。返工复测在隔离的 `CODEX_HOME` 里进行，探测器读的是该目录下的 `sessions`。标题取同级 `session_index.jsonl` 的 `thread_name`（同一 `id` 取最后一行）。
 
-| 信号 | CLI（交互式 `codex`，`source=cli`） | GUI（Codex Desktop，`source=vscode`） |
+| 信号 | CLI（交互式 `codex`，`source=cli`） | 桌面端（Codex Desktop，`source=vscode`、`originator=Codex Desktop`） |
 | :-- | :-- | :-- |
-| 运行中 | 实测可读：`task_started`。数据源写下后 0.51 / 0.14 s 报出（首轮 / 后续轮）。[^x1] | 未验证[^g] |
-| 已完成 | 实测可读：`task_complete`。回复出现后 0.15 / 0.34 s。[^x1] | 未验证[^g] |
-| 等待确认/输入 | 不可读：审批请求不写入 rollout，审批框显示期间仍是 `task_started`；拒绝后写入 `turn_aborted`。[^x4] | 未验证[^g] |
-| 异常中断 | 实测可读：Esc 中止后写入 `turn_aborted`，0.10 s；进程被杀后，该工作目录下已无 `codex` 进程，0.06 s 判为中止。[^x2][^x3] | 未验证[^g] |
-| 你回到会话 | 实测可读：同一 rollout 出现新的 `task_started`，回车后 0.21 s。[^x1] | 未验证[^g] |
-| 子会话归属 | 实测可读：子会话有独立 rollout，`source.subagent.thread_spawn` 加 `parent_thread_id` 指向父会话；子会话写下 `task_started` 后 0.17 s 报出该子会话及其父会话（M1 首轮记录，当时 Codex 在真实目录里运行）。[^m1x] | 未验证[^g] |
+| 运行中 | 实测可读：`task_started`。数据源写下后 0.51 / 0.14 s 报出（首轮 / 后续轮）。[^x1] | 数据源已核对，端到端未验证[^v3] |
+| 已完成 | 实测可读：`task_complete`。回复出现后 0.15 / 0.34 s。[^x1] | 数据源已核对，端到端未验证[^v3] |
+| 等待确认/输入 | 不可读：审批请求不写入 rollout，审批框显示期间仍是 `task_started`；拒绝后写入 `turn_aborted`。[^x4] | 未验证（U7 只记录）[^v3] |
+| 异常中断 | 实测可读：Esc 中止后写入 `turn_aborted`，0.10 s；进程被杀后，该工作目录下已无 `codex` 进程，0.06 s 判为中止。[^x2][^x3] | 数据源已核对，端到端未验证[^v3] |
+| 你回到会话 | 实测可读：同一 rollout 出现新的 `task_started`，回车后 0.21 s。[^x1] | 数据源已核对，端到端未验证[^v3] |
+| 子会话归属 | 实测可读：子会话有独立 rollout，`source.subagent.thread_spawn` 加 `parent_thread_id` 指向父会话；子会话写下 `task_started` 后 0.17 s 报出该子会话及其父会话（M1 首轮记录，当时 Codex 在真实目录里运行）。[^m1x] | 数据源已核对（`guardian` 等子线程有 `parent_thread_id`），端到端未验证；合成数据下子线程折叠进父会话[^v3] |
 
 ### Antigravity
 
-数据源：`~/.gemini/antigravity-cli/conversation_summaries.db`（CLI）和 `~/.gemini/antigravity/conversation_summaries.db`（IDE）只读，只查询状态、时间戳、工作区、父会话字段，不查询标题、预览和摘要；`presence/<id>.lock` 只看是否有进程持有。返工不做新的实测，下表全部来自 M1 首轮。
+数据源：`~/.gemini/antigravity-cli/conversation_summaries.db`（CLI）和 `~/.gemini/antigravity/conversation_summaries.db`（IDE）只读，只查询状态、时间戳、工作区、父会话字段和标题（PLAN v3 起），不查询预览和摘要；`presence/<id>.lock` 只看是否有进程持有。返工不做新的实测，下表全部来自 M1 首轮。
 
 | 信号 | CLI（`agy`，以非交互的 `agy -p` 实测[^a0]） | GUI（Antigravity IDE） |
 | :-- | :-- | :-- |
@@ -122,4 +155,5 @@ Antigravity 和 `codex exec` 的记录来自 M1 首轮的驱动脚本（提交 `
 [^m1h]: [m1/codex-exec-hosted.md](probe-logs/m1/codex-exec-hosted.md)
 [^a0]: 交互式 `agy` 在实测环境里会先弹出一个新的首次引导步骤（选择配色），完成后会写入用户的 agy 设置，所以没有走交互界面。
 [^a1]: [m1/antigravity-cli-print.md](probe-logs/m1/antigravity-cli-print.md)
+[^v3]: 见上文「桌面端（PLAN v3）」：数据源只读核对过，端到端由用户清单 U1–U7 验证，完成前不计为实测。
 [^g]: GUI 入口需要人工在应用里操作，M1 没有现场实测。被动观察到：Claude 桌面端条目使用同一组 `status` 值（含 `waiting`）；Codex Desktop 的 rollout 格式与 CLI 相同，并有 `guardian` 子线程；Antigravity IDE 库结构与 CLI 库相同。这些只说明字段存在，没有测过状态变化和延迟。
