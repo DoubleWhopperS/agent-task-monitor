@@ -6,11 +6,11 @@ import Testing
 @Suite struct PrivacyModeTests {
     let snapshot = DemoData.snapshot()
 
-    /// Every text a card shows, in the order the panel draws them.
+    /// Every text a card holds, the lines the panel draws (`headline`, `detail`) among them.
     private func texts(_ panel: PanelModel) -> [String] {
-        panel.attention.flatMap { [$0.source, $0.project, $0.title, $0.summary, $0.statusText, $0.subagentText] }
-            + panel.running.flatMap { [$0.source, $0.project, $0.title, $0.summary, $0.runningText, $0.lastActiveText, $0.subagentText] + $0.badges }
-            + panel.handled.flatMap { [$0.project, $0.statusText] }
+        panel.attention.flatMap { [$0.headline, $0.detail, $0.source, $0.project, $0.title, $0.identity, $0.summary, $0.statusText, $0.subagentText] }
+            + panel.running.flatMap { [$0.headline, $0.detail, $0.source, $0.project, $0.title, $0.identity, $0.summary, $0.runningText, $0.lastActiveText, $0.subagentText] + $0.badges }
+            + panel.handled.flatMap { [$0.headline, $0.detail, $0.project, $0.title, $0.identity, $0.statusText] }
     }
 
     @Test func theDemoHasTitlesAndSummariesToHide() {
@@ -42,9 +42,15 @@ import Testing
             card.summary = ""
             return card
         }
+        func strip(_ card: HandledCard) -> HandledCard {
+            var card = card
+            card.title = ""
+            return card
+        }
         #expect(privacy.attention == open.attention.map(strip), "only title and summary change")
         #expect(privacy.running == open.running.map(strip))
-        #expect(privacy.handled == open.handled)
+        #expect(privacy.handled == open.handled.map(strip))
+        #expect(open.handled.contains { !$0.title.isEmpty }, "the demo has a handled card with a title to hide")
         #expect(privacy.attention.allSatisfy { !$0.project.isEmpty && !$0.statusText.isEmpty && !$0.source.isEmpty })
         #expect(privacy.attention.map(\.statusText).contains("已完成 · 已等 28 分钟"))
         #expect(privacy.running.allSatisfy { !$0.project.isEmpty && !$0.runningText.isEmpty })

@@ -36,7 +36,9 @@ enum DemoRenderer {
         func model(privacy: Bool = false) -> AppModel {
             var preferences = Preferences.default
             preferences.privacyMode = privacy
-            return AppModel(demo: DemoData.snapshot(), now: DemoData.now, preferences: preferences)
+            let model = AppModel(demo: DemoData.snapshot(), now: DemoData.now, preferences: preferences)
+            model.handledExpanded = true // so that the picture shows the cards of all three sections
+            return model
         }
         if privacy {
             write(PanelView(model: model(privacy: true), rendering: true), "panel-privacy.png")

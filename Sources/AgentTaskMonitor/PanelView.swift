@@ -102,13 +102,16 @@ struct AttentionCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                RuntimeBadge(runtime: card.runtime, text: card.source)
-                Spacer()
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                CardHeadline(text: card.headline)
                 Button("标记已处理", action: markHandled).buttonStyle(SmallButtonStyle())
             }
-            Text(card.project).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-            CardText(title: card.title, identity: card.identity, summary: card.summary)
+            HStack(spacing: 6) {
+                RuntimeBadge(runtime: card.runtime, text: card.source)
+                CardDetail(text: card.detail)
+                Spacer(minLength: 0)
+            }
+            CardSummary(text: card.summary)
             Text(card.statusText).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.reason(card.reason))
             if !card.subagentText.isEmpty {
                 Text(card.subagentText).font(.system(size: 12)).foregroundStyle(.secondary)
@@ -129,13 +132,14 @@ struct RunningCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
+            CardHeadline(text: card.headline)
             HStack(spacing: 6) {
                 RuntimeBadge(runtime: card.runtime, text: card.source)
                 ForEach(card.badges, id: \.self) { Tag(text: $0, color: .gray) }
-                Spacer()
+                CardDetail(text: card.detail)
+                Spacer(minLength: 0)
             }
-            Text(card.project).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-            CardText(title: card.title, identity: card.identity, summary: card.summary)
+            CardSummary(text: card.summary)
             Text(([card.runningText, card.lastActiveText] + (card.subagentText.isEmpty ? [] : [card.subagentText])).joined(separator: " · "))
                 .font(.system(size: 12)).foregroundStyle(.secondary)
         }
@@ -151,11 +155,14 @@ struct HandledRow: View {
     let card: HandledCard
 
     var body: some View {
-        HStack(spacing: 6) {
-            Circle().fill(Palette.runtime(card.runtime)).frame(width: 6, height: 6)
-            Text(card.project).font(.system(size: 12)).lineLimit(1)
-            Spacer()
-            Text(card.statusText).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+        VStack(alignment: .leading, spacing: 3) {
+            CardHeadline(text: card.headline)
+            HStack(spacing: 6) {
+                Circle().fill(Palette.runtime(card.runtime)).frame(width: 6, height: 6)
+                Text(([card.detail, card.statusText].filter { !$0.isEmpty }).joined(separator: " · "))
+                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 0)
+            }
         }
         .padding(.horizontal, 10).padding(.vertical, 4)
     }
@@ -200,17 +207,38 @@ struct RuntimeStatusPage: View {
 
 // MARK: - Small parts
 
-/// A card's task title (or, without one, what tells it apart from its neighbours) and latest step; nothing
-/// when all are empty (privacy mode).
-struct CardText: View {
-    let title: String
-    let identity: String
-    let summary: String
+/// A card's first line, in the boldest type of the card: the session's title, else what tells it apart, else the
+/// project (`PanelCard.headline`). At most two lines, then an ellipsis, so a long title never stretches the card.
+struct CardHeadline: View {
+    let text: String
 
     var body: some View {
-        if !title.isEmpty { Text(title).font(.system(size: 12)).lineLimit(1) }
-        if !identity.isEmpty { Text(identity).font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit().lineLimit(1) }
-        if !summary.isEmpty { Text(summary).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1) }
+        Text(text).font(.system(size: 13, weight: .semibold)).monospacedDigit()
+            .lineLimit(2).truncationMode(.tail)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The project beside the runtime tags, smaller and fainter than the headline; nothing when the headline is the
+/// project. It gives way first when the row is short of room.
+struct CardDetail: View {
+    let text: String
+
+    var body: some View {
+        if !text.isEmpty {
+            Text(text).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                .layoutPriority(-1)
+        }
+    }
+}
+
+/// The latest step, when the source records one (demo data only); nothing in privacy mode.
+struct CardSummary: View {
+    let text: String
+
+    var body: some View {
+        if !text.isEmpty { Text(text).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1) }
     }
 }
 

@@ -84,7 +84,29 @@ public enum PanelSection: String, CaseIterable, Sendable {
     }
 }
 
-public struct AttentionCard: Equatable, Identifiable, Sendable {
+/// The card hierarchy shared by the three sections: the first, boldest line (`headline`) is the session's title;
+/// without one, what tells the card apart from the other untitled cards of its runtime and project (`identity`);
+/// else the project, as for the only such card and in privacy mode. The project otherwise moves to the smaller,
+/// fainter `detail`, which is empty when the project already is the headline.
+public protocol PanelCard {
+    var project: String { get }
+    var title: String { get }
+    var identity: String { get }
+}
+
+extension PanelCard {
+    public var headline: String {
+        if !title.isEmpty { return title }
+        if !identity.isEmpty { return identity }
+        return project
+    }
+
+    public var detail: String {
+        title.isEmpty && identity.isEmpty ? "" : project
+    }
+}
+
+public struct AttentionCard: PanelCard, Equatable, Identifiable, Sendable {
     public var id: String
     public var runtime: Runtime
     public var source: String
@@ -103,7 +125,7 @@ public struct AttentionCard: Equatable, Identifiable, Sendable {
     public var subagentText: String
 }
 
-public struct RunningCard: Equatable, Identifiable, Sendable {
+public struct RunningCard: PanelCard, Equatable, Identifiable, Sendable {
     public var id: String
     public var runtime: Runtime
     public var source: String
@@ -124,10 +146,14 @@ public struct RunningCard: Equatable, Identifiable, Sendable {
     public var subagentText: String
 }
 
-public struct HandledCard: Equatable, Identifiable, Sendable {
+public struct HandledCard: PanelCard, Equatable, Identifiable, Sendable {
     public var id: String
     public var runtime: Runtime
     public var project: String
+    /// The session's title while its runtime still reports it (memory only); empty without one and in privacy mode.
+    public var title: String = ""
+    /// See `AttentionCard.identity`, among the 「近期已处理」 cards.
+    public var identity: String = ""
     /// e.g. 「已完成 · 手动标记 · 5 分钟前」
     public var statusText: String
 }
@@ -189,13 +215,21 @@ public struct PanelModel: Equatable, Sendable {
             for index in attention.indices { attention[index].identity = identities[attention[index].id] ?? "" }
             for index in running.indices { running[index].identity = identities[running[index].id] ?? "" }
         }
-        handled = snapshot.handled.filter { filter.includes($0.runtime) }
-            .map { entry in
-                let how = entry.handledBy?.label ?? "已处理"
-                let when = entry.handledAt.map { Self.ago(now.timeIntervalSince($0)) } ?? ""
-                return HandledCard(id: entry.id, runtime: entry.runtime, project: entry.project,
-                                   statusText: [entry.reason.label, how, when].filter { !$0.isEmpty }.joined(separator: " · "))
-            }
+        let handledEntries = snapshot.handled.filter { filter.includes($0.runtime) }
+        handled = handledEntries.map { entry in
+            let how = entry.handledBy?.label ?? "已处理"
+            let when = entry.handledAt.map { Self.ago(now.timeIntervalSince($0)) } ?? ""
+            return HandledCard(id: entry.id, runtime: entry.runtime, project: entry.project, title: title(entry.sessionKey, entry.title),
+                               statusText: [entry.reason.label, how, when].filter { !$0.isEmpty }.joined(separator: " · "))
+        }
+        if !privacy {
+            // Told apart among themselves: the section is apart from the cards above.
+            let untitled = zip(handled, handledEntries).filter { $0.0.title.isEmpty }
+            let identities = Self.identities(untitled.map { card, entry in
+                (card.id, "\(card.runtime.rawValue)\u{1F}\(card.project)", snapshot.labels[entry.sessionKey])
+            }, now: now, timeZone: timeZone)
+            for index in handled.indices { handled[index].identity = identities[handled[index].id] ?? "" }
+        }
     }
 
     public var counts: (attention: Int, running: Int, handled: Int) {
@@ -277,7 +311,9 @@ public struct PanelModel: Equatable, Sendable {
 public enum DemoData {
     public static let now = Date(timeIntervalSince1970: 1_767_225_600) // 2026-01-01T00:00:00Z
     /// The invented task titles of the demo cards (privacy mode hides them).
-    public static let titles = ["给笔记加离线同步", "批量补全图片标签", "修复月度账单取整", "重建搜索索引", "更新安装文档"]
+    /// The last one is long, to show that a card's first line stops at two lines.
+    public static let titles = ["给笔记加离线同步", "批量补全图片标签", "修复月度账单取整", "重建搜索索引", "更新安装文档",
+                                "排查夜间同步任务偶发超时的原因，补充重试日志，拆分大批量写入，再给失败的分片加上自动重放和告警通知，最后更新运维手册里的排障步骤"]
 
     public static func snapshot() -> MonitorSnapshot {
         func entry(_ n: Int, _ runtime: Runtime, _ project: String, _ reason: AttentionReason, waited minutes: Double,
@@ -325,7 +361,8 @@ public enum DemoData {
             ],
             handled: [
                 entry(8, .codex, "cli-tools", .completed, waited: 40, handled: .markedHandled, handledAgo: 9),
-                entry(9, .claudeCode, "notes-app", .completed, waited: 90, handled: .newInput, handledAgo: 35),
+                entry(9, .claudeCode, "notes-app", .completed, waited: 90, handled: .newInput, handledAgo: 35,
+                      title: DemoData.titles[5]),
             ],
             runtimes: runtimes,
             subagents: ["demo-session-2": 1]
