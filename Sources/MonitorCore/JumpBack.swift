@@ -93,7 +93,7 @@ public struct HostLocator: Sendable {
     /// process has exited, perhaps this one's, and none is trusted.
     func candidates(_ location: SessionLocation) -> [ProcessRecord] {
         if location.entry == .desktop {
-            return processes.processes(matching: Self.desktopAppNames(location.runtime))
+            return Self.desktopApps(location.runtime, in: processes)
         }
         let folder = location.cwd.map(canonicalPath)
         let clis = processes.processes(matching: Self.cliNames(location.runtime))
@@ -146,15 +146,22 @@ public struct HostLocator: Sendable {
         }
     }
 
-    /// Process names of each runtime's desktop app (its main executable). The Codex desktop app ships inside
-    /// ChatGPT.app (bundle `com.openai.codex`); a standalone build is named Codex.
-    public static func desktopAppNames(_ runtime: Runtime) -> @Sendable (String) -> Bool {
+    /// The processes of a runtime's desktop app (its main executable). The Claude app runs as `Claude`. The
+    /// Codex desktop app ships as ChatGPT.app with bundle `com.openai.codex`; the ChatGPT chat app has the
+    /// same process name, so only the bundle tells them apart.
+    public static func desktopApps(_ runtime: Runtime, in processes: ProcessInspecting) -> [ProcessRecord] {
         switch runtime {
-        case .claudeCode: return { $0 == "Claude" }
-        case .codex: return { $0 == "ChatGPT" || $0 == "Codex" }
-        case .antigravity: return { _ in false }
+        case .claudeCode:
+            return processes.processes(matching: { $0 == "Claude" })
+        case .codex:
+            return processes.processes(matching: { $0 == "ChatGPT" || $0 == "Codex" })
+                .filter { $0.bundleID == codexDesktopBundleID }
+        case .antigravity:
+            return []
         }
     }
+
+    public static let codexDesktopBundleID = "com.openai.codex"
 }
 
 /// What a click on a card did. A 「等你处理」 entry is handled either way (`HandledReason.openedCard`); a

@@ -40,7 +40,7 @@
 | 平台代跑的 CLI 会话的 `name` | `nameSource=derived`，目录名加序号，不当标题 | SuperPlanner 勘察；Executor 复核字段（只看枚举值和长度） |
 | 终端里手动开的 `claude` 的 `name`、`nameSource` | **未验证**：没有在线样本，本轮也没有跑 CLI 批次；预计同为 `derived` | — |
 | Codex 桌面端 rollout | 与 CLI 同一格式；`session_index.jsonl` 里有桌面端和终端会话的 `thread_name`，`codex exec` 不在 | SuperPlanner 勘察；Executor 复核字段 |
-| Codex 桌面端的进程 | 所有会话由 ChatGPT 应用（bundle `com.openai.codex`）承载，存活按「ChatGPT 或 Codex 应用进程在不在」判断 | Executor 只读查看进程表 |
+| Codex 桌面端的进程 | 所有会话由 ChatGPT 应用（bundle `com.openai.codex`）承载，存活按「bundle 为 `com.openai.codex` 的应用进程在不在」判断（同名的 ChatGPT 聊天应用不算） | Executor 只读查看进程表 |
 | 桌面端「进程在运行中消失」 | 只用合成数据测试（`StateMachineTests`），不在真机上实测：强退应用会打断其他会话 | PLAN v3 C3 |
 | `claude://code/continue?session=…` | Claude 应用注册了这条路由，实际效果未验证；做成默认关闭的实验开关 | PLAN v3 C4 |
 

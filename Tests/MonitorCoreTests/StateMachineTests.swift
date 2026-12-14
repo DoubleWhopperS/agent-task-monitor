@@ -580,6 +580,17 @@ extension StateMachineTests {
         #expect(recorder.firsts == 1)
     }
 
+    /// Only the ChatGPT chat app (same process name, another bundle) is left: the Codex app has quit.
+    @Test func codexDesktopAppQuittingWithTheChatAppOpenIsAborted() throws {
+        let (codex, clock, engine, recorder) = try codexDesktop()
+        try codex.event("task_started", at: 1)
+        poll(engine, clock, at: 2)
+        codex.processes.records = [ProcessRecord(pid: 7001, name: "ChatGPT", cwd: "/", bundleID: "com.openai.chat")]
+        poll(engine, clock, at: 14)
+        #expect(engine.snapshot.attention.map(\.reason) == [.aborted])
+        #expect(recorder.firsts == 1)
+    }
+
     @Test func codexDesktopAppQuittingWhileIdleClosesTheEntry() throws {
         let (codex, clock, engine, _) = try codexDesktop()
         try codex.event("task_started", at: 1)

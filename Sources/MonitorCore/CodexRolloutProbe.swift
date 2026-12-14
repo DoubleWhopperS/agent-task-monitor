@@ -79,7 +79,7 @@ public final class CodexRolloutProbe: SessionProbe {
         var seen = 0
         let codexProcesses = processes.processes(matching: { $0 == "codex" || $0.hasPrefix("codex-") })
         // The desktop app hosts all its sessions in one process: they are alive while the app runs.
-        let desktopRunning = !processes.processes(matching: HostLocator.desktopAppNames(.codex)).isEmpty
+        let desktopRunning = !HostLocator.desktopApps(.codex, in: processes).isEmpty
         let titles = readTitles()
         let files = rolloutFiles()
         let present = Set(files.map(\.path))

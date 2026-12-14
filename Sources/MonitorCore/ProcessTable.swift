@@ -7,12 +7,15 @@ public struct ProcessRecord: Sendable, Equatable {
     public var name: String
     public var cwd: String?
     public var startedAt: Date?
+    /// Bundle identifier of the app whose main executable this process runs; nil for any other process.
+    public var bundleID: String?
 
-    public init(pid: Int32, name: String, cwd: String?, startedAt: Date? = nil) {
+    public init(pid: Int32, name: String, cwd: String?, startedAt: Date? = nil, bundleID: String? = nil) {
         self.pid = pid
         self.name = name
         self.cwd = cwd
         self.startedAt = startedAt
+        self.bundleID = bundleID
     }
 }
 
@@ -68,7 +71,8 @@ public struct LiveProcessTable: ProcessInspecting {
         allPIDs().compactMap { pid in
             let name = processName(pid)
             guard !name.isEmpty, matching(name) else { return nil }
-            return ProcessRecord(pid: pid, name: name, cwd: currentDirectory(pid), startedAt: startTime(pid: pid))
+            return ProcessRecord(pid: pid, name: name, cwd: currentDirectory(pid), startedAt: startTime(pid: pid),
+                                 bundleID: bundleIdentifier(pid))
         }
     }
 
@@ -100,6 +104,17 @@ public struct LiveProcessTable: ProcessInspecting {
         var buffer = [CChar](repeating: 0, count: 256)
         guard proc_name(pid, &buffer, UInt32(buffer.count)) > 0 else { return "" }
         return String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    /// The bundle identifier of the app when the process runs an app's main executable
+    /// (`<name>.app/Contents/MacOS/<executable>`); read from the bundle's Info.plist.
+    private func bundleIdentifier(_ pid: Int32) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        let path = String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        guard let range = path.range(of: ".app/Contents/MacOS/", options: .backwards),
+              !path[range.upperBound...].contains("/") else { return nil }
+        return Bundle(path: String(path[..<range.lowerBound]) + ".app")?.bundleIdentifier
     }
 
     private func currentDirectory(_ pid: Int32) -> String? {

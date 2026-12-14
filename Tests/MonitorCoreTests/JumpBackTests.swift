@@ -239,7 +239,7 @@ extension JumpBackTests {
     static let desktopProcesses = StubProcesses(records: [
         ProcessRecord(pid: 2889, name: "Claude", cwd: "/"),
         ProcessRecord(pid: 1702, name: "claude", cwd: folder),
-        ProcessRecord(pid: 6595, name: "ChatGPT", cwd: "/"),
+        ProcessRecord(pid: 6595, name: "ChatGPT", cwd: "/", bundleID: HostLocator.codexDesktopBundleID),
         ProcessRecord(pid: 6648, name: "codex", cwd: "/"),
         ProcessRecord(pid: 900, name: "Terminal", cwd: "/"),
         ProcessRecord(pid: 901, name: "claude", cwd: folder),
@@ -259,6 +259,19 @@ extension JumpBackTests {
         let none = HostLocator(processes: StubProcesses(records: [ProcessRecord(pid: 901, name: "claude", cwd: Self.folder)]),
                                application: { _ in HostApplication(pid: 1, name: "Terminal") })
         #expect(none.locate(Self.location(.claudeCode, .desktop)) == nil)
+    }
+
+    /// The ChatGPT chat app has the Codex app's process name; it is not the host of a Codex desktop session.
+    @Test func theChatGPTChatAppIsNotTheCodexApp() {
+        let chat = ProcessRecord(pid: 7001, name: "ChatGPT", cwd: "/", bundleID: "com.openai.chat")
+        let onlyChat = HostLocator(processes: StubProcesses(records: [chat]),
+                                   application: { pid in HostApplication(pid: pid, name: "ChatGPT") })
+        #expect(onlyChat.locate(Self.location(.codex, .desktop, host: nil)) == nil)
+        let both = StubProcesses(records: [chat, ProcessRecord(pid: 6595, name: "ChatGPT", cwd: "/", bundleID: HostLocator.codexDesktopBundleID)])
+        #expect(HostLocator.desktopApps(.codex, in: both).map(\.pid) == [6595])
+        let outcome = JumpBack.perform(location: Self.location(.codex, .desktop, host: nil), project: "desktop-api",
+                                       locate: onlyChat.locate, activate: { _ in true }, copy: { _ in })
+        #expect(outcome == .copied)
     }
 
     @Test func theEngineKeepsWhatTheRegistryRecordsForTheClick() throws {

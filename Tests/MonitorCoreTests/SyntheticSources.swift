@@ -40,7 +40,8 @@ struct SyntheticCodex {
         file = day.appendingPathComponent("rollout-2026-01-15T10-00-00-\(uuid(id)).jsonl")
         try Data().write(to: file)
         processes = SwitchableProcesses([desktop
-            ? ProcessRecord(pid: 4343, name: "ChatGPT", cwd: "/", startedAt: syntheticBase.addingTimeInterval(-600))
+            ? ProcessRecord(pid: 4343, name: "ChatGPT", cwd: "/", startedAt: syntheticBase.addingTimeInterval(-600),
+                            bundleID: HostLocator.codexDesktopBundleID)
             : ProcessRecord(pid: 4242, name: "codex", cwd: cwd, startedAt: syntheticBase.addingTimeInterval(-60))])
         let origin = desktop ? "\"originator\":\"Codex Desktop\",\"source\":\"vscode\"" : "\"originator\":\"codex_cli_rs\",\"source\":\"cli\""
         try write("session_meta", at: 0,
