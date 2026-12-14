@@ -19,7 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let model: AppModel
         switch options.mode {
-        case .demo, .render:
+        case .demo, .render, .renderIcon:
             var preferences = Preferences.default
             preferences.privacyMode = options.privacy
             model = AppModel(demo: DemoData.snapshot(), now: DemoData.now, preferences: preferences)

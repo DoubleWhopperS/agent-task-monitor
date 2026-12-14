@@ -12,13 +12,14 @@ usage:
   AgentTaskMonitor --render-demo DIR                  write the demo panel, status page, settings page and menu bar
                                                       icons as PNG to DIR
   AgentTaskMonitor --render-demo DIR --privacy        write the demo panel in privacy mode as panel-privacy.png
+  AgentTaskMonitor --render-icon DIR                  write the app icon as an .iconset to DIR (for iconutil)
 
 root options (default: the runtime's standard location under the home directory):
   --claude-root DIR  --codex-root DIR  --antigravity-cli-root DIR  --antigravity-ide-root DIR
 """
 
 struct LaunchOptions {
-    enum Mode { case live, demo, render(URL) }
+    enum Mode { case live, demo, render(URL), renderIcon(URL) }
     var mode = Mode.live
     var privacy = false
     var stateDir: URL?
@@ -35,6 +36,9 @@ struct LaunchOptions {
             case "--render-demo":
                 guard let value = iterator.next() else { return nil }
                 mode = .render(URL(fileURLWithPath: value))
+            case "--render-icon":
+                guard let value = iterator.next() else { return nil }
+                mode = .renderIcon(URL(fileURLWithPath: value))
             case "--state-dir":
                 guard let value = iterator.next() else { return nil }
                 stateDir = URL(fileURLWithPath: value)
@@ -65,6 +69,9 @@ guard let options = LaunchOptions(Array(CommandLine.arguments.dropFirst())) else
 
 if case .render(let directory) = options.mode {
     exit(DemoRenderer.render(to: directory, privacy: options.privacy))
+}
+if case .renderIcon(let directory) = options.mode {
+    exit(IconRenderer.render(to: directory))
 }
 
 let application = NSApplication.shared
