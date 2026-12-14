@@ -56,14 +56,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 /// The menu bar item and its popover panel.
 ///
 /// The panel closes on a click anywhere outside it (other apps' windows, the desktop, other menu bar items),
-/// on Escape and when the app stops being active; `PanelDismissal` decides. `NSApp.activate()` only asks the
-/// system to activate the app (macOS 14), so a transient popover could miss clicks in other apps: clicks are
-/// watched with event monitors instead, mouse-down only, which needs no Accessibility or Input Monitoring access.
+/// on Escape and when the app stops being active, except when a card click handed the focus to the session's
+/// app; `PanelDismissalController` decides. `NSApp.activate()` only asks the system to activate the app
+/// (macOS 14), so a transient popover could miss clicks in other apps: clicks are watched with event monitors
+/// instead, mouse-down only, which needs no Accessibility or Input Monitoring access.
 @MainActor
 final class StatusItemController: NSObject, NSPopoverDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = NSPopover()
     private let model: AppModel
+    private var dismissal: PanelDismissalController?
     /// Event monitors and the resign-active observer, while the panel is shown.
     private var monitors: [Any] = []
     private var resignObserver: NSObjectProtocol?
@@ -77,6 +79,18 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         item.button?.target = self
         item.button?.action = #selector(toggle)
         item.button?.imagePosition = .imageLeading
+        dismissal = PanelDismissalController(
+            isShown: { [weak self] in self?.popover.isShown ?? false },
+            panelFrame: { [weak self] in self?.popover.contentViewController?.view.window?.frame },
+            statusItemFrame: { [weak self] in self?.item.button?.window?.frame },
+            perform: { [weak self] action in
+                switch action {
+                case .open: self?.open()
+                case .close: self?.popover.performClose(nil)
+                case .none: break
+                }
+            })
+        model.onHandOff = { [weak self] in self?.dismissal?.handingOff() }
     }
 
     func update(_ state: MenuBarState) {
@@ -95,36 +109,31 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     }
 
     @objc private func toggle() {
-        handle(.statusItemPressed)
+        dismissal?.statusItemPressed()
     }
 
-    private func handle(_ event: PanelDismissal.Event) {
-        let action = PanelDismissal.action(for: event, isShown: popover.isShown,
-                                           panel: popover.contentViewController?.view.window?.frame,
-                                           statusItem: item.button?.window?.frame)
-        switch action {
-        case .open: open()
-        case .close: popover.performClose(nil)
-        case .none: break
-        }
-    }
-
-    /// Mouse-down in other apps (global) and in this one (local), Escape, and the app resigning active.
+    /// Mouse-down in other apps (global) and in this one (local), Escape, and the app resigning active. Each
+    /// event is passed on with its own location, never the pointer's position when the monitor runs.
     private func watch() {
         guard monitors.isEmpty else { return }
         let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: clicks, handler: { [weak self] _ in
-            MainActor.assumeIsolated { self?.handle(.mouseDown(NSEvent.mouseLocation)) }
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: clicks, handler: { [weak self] event in
+            let point = event.locationInWindow
+            let frame = event.window?.frame
+            MainActor.assumeIsolated { self?.dismissal?.mouseDown(locationInWindow: point, windowFrame: frame) }
         }) {
             monitors.append(global)
         }
         if let local = NSEvent.addLocalMonitorForEvents(matching: clicks.union(.keyDown), handler: { [weak self] event in
+            let isKey = event.type == .keyDown
+            let isEscape = isKey && event.keyCode == 53
+            let point = isKey ? .zero : event.locationInWindow
+            let frame = event.window?.frame
             MainActor.assumeIsolated {
-                if event.type == .keyDown {
-                    guard event.keyCode == 53 else { return } // Escape
-                    self?.handle(.escape)
-                } else {
-                    self?.handle(.mouseDown(NSEvent.mouseLocation))
+                if isEscape {
+                    self?.dismissal?.escape()
+                } else if !isKey {
+                    self?.dismissal?.mouseDown(locationInWindow: point, windowFrame: frame)
                 }
             }
             return event
@@ -133,7 +142,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         }
         resignObserver = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification,
                                                                 object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.handle(.appResignedActive) }
+            MainActor.assumeIsolated { self?.dismissal?.appResignedActive() }
         }
     }
 

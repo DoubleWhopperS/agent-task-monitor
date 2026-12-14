@@ -22,6 +22,8 @@ final class AppModel {
     @ObservationIgnored private let runner: EngineRunner?
     @ObservationIgnored private let loginItems: LoginItemControlling
     @ObservationIgnored var onSnapshot: ((MonitorSnapshot) -> Void)?
+    /// Called right before a card click brings the session's app forward, so the panel stays open.
+    @ObservationIgnored var onHandOff: (() -> Void)?
 
     /// Live model fed by `runner`.
     init(runner: EngineRunner, loginItems: LoginItemControlling) {
@@ -74,6 +76,7 @@ final class AppModel {
         runner.openCard(id: id) { target in
             Task { @MainActor in
                 let links = self.preferences.experimentalSessionLinks
+                if target != nil { self.onHandOff?() }
                 self.notice = target.map { HostApps.jumpBack(to: $0, openSessionLinks: links).notice } ?? "这个任务已不在列表里"
             }
         }

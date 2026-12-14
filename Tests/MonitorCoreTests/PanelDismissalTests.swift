@@ -84,3 +84,107 @@ import Testing
         #expect(PanelDismissal.action(for: .mouseDown(CGPoint(x: 1100, y: 800)), isShown: true, panel: nil, statusItem: Self.statusItem) == .close)
     }
 }
+
+/// The path from a monitor's event to the panel (PLAN v3 review of the panel fix): the event's own location
+/// decides, never the pointer's position when the monitor runs, and a card click that hands the focus to the
+/// session's app keeps the panel open.
+@MainActor
+@Suite struct PanelDismissalControllerTests {
+    /// A panel that opens and closes as the controller says, with a clock.
+    @MainActor final class Panel {
+        var shown = true
+        var actions: [PanelDismissal.Action] = []
+        var time = Date(timeIntervalSince1970: 1_000_000)
+        lazy var controller = PanelDismissalController(
+            isShown: { self.shown },
+            panelFrame: { self.shown ? PanelDismissalTests.panel : nil },
+            statusItemFrame: { PanelDismissalTests.statusItem },
+            now: { self.time },
+            perform: { action in
+                self.actions.append(action)
+                if action == .open { self.shown = true }
+                if action == .close { self.shown = false }
+            })
+    }
+
+    @Test func aWindowlessEventIsInScreenCoordinatesAWindowsEventIsMovedByItsFrame() {
+        #expect(PanelDismissalController.screenPoint(locationInWindow: CGPoint(x: 1039, y: 600), windowFrame: nil) == CGPoint(x: 1039, y: 600))
+        #expect(PanelDismissalController.screenPoint(locationInWindow: CGPoint(x: 1, y: 244), windowFrame: PanelDismissalTests.panel)
+                == CGPoint(x: 1041, y: 600))
+    }
+
+    /// A click just outside the panel in another app (no window here), whatever the pointer does afterwards.
+    @Test func aClickJustOutsideClosesThePanel() {
+        let panel = Panel()
+        panel.controller.mouseDown(locationInWindow: CGPoint(x: 1039, y: 600), windowFrame: nil)
+        #expect(panel.actions == [.close])
+    }
+
+    /// A click just inside the panel's edge (in the panel's window) keeps it open.
+    @Test func aClickJustInsideKeepsThePanelOpen() {
+        let panel = Panel()
+        panel.controller.mouseDown(locationInWindow: CGPoint(x: 1, y: 244), windowFrame: PanelDismissalTests.panel)
+        #expect(panel.actions.isEmpty)
+        #expect(panel.shown)
+    }
+
+    /// One click on the menu bar item (in its window), then its action: closed once, not reopened.
+    @Test func aClickOnTheItemClosesOnce() {
+        let panel = Panel()
+        panel.controller.mouseDown(locationInWindow: CGPoint(x: 20, y: 12), windowFrame: PanelDismissalTests.statusItem)
+        panel.controller.statusItemPressed()
+        #expect(panel.actions == [.close])
+        #expect(!panel.shown)
+    }
+
+    /// A card click: mouse-down on the card, the hand-off, then this app resigning active. The panel stays;
+    /// the next click elsewhere closes it.
+    @Test func aCardClickThatBringsTheSessionsAppForwardKeepsThePanel() {
+        let panel = Panel()
+        panel.controller.mouseDown(locationInWindow: CGPoint(x: 60, y: 444), windowFrame: PanelDismissalTests.panel)
+        panel.controller.handingOff()
+        panel.time.addTimeInterval(0.4)
+        panel.controller.appResignedActive()
+        #expect(panel.actions.isEmpty)
+        #expect(panel.shown)
+        panel.controller.mouseDown(locationInWindow: CGPoint(x: 300, y: 400), windowFrame: nil)
+        #expect(panel.actions == [.close])
+    }
+
+    @Test func leavingTheAppWithoutACardClickClosesThePanel() {
+        let panel = Panel()
+        panel.controller.appResignedActive()
+        #expect(panel.actions == [.close])
+    }
+
+    /// The hand-off covers one resign, soon after the click: a later one, or a second one, closes the panel.
+    @Test func theHandOffIsOneResignSoonAfterTheClick() {
+        let late = Panel()
+        late.controller.handingOff()
+        late.time.addTimeInterval(PanelDismissalController.handOffGrace + 1)
+        late.controller.appResignedActive()
+        #expect(late.actions == [.close])
+
+        let twice = Panel()
+        twice.controller.handingOff()
+        twice.controller.appResignedActive()
+        twice.shown = true
+        twice.controller.appResignedActive()
+        #expect(twice.actions == [.close])
+    }
+
+    /// The app's monitors pass each event's own location on; none reads where the pointer is now.
+    @Test func theMonitorsUseTheEventsOwnLocation() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/AgentTaskMonitor/AppDelegate.swift")
+        let text = try String(contentsOf: file, encoding: .utf8)
+        #expect(!text.contains("mouseLocation"))
+        #expect(text.components(separatedBy: "event.locationInWindow").count - 1 == 2, "the global and the local monitor")
+        #expect(text.contains("addGlobalMonitorForEvents(matching: clicks"))
+        // A card click announces the hand-off before it brings the session's app forward.
+        let model = try String(contentsOf: file.deletingLastPathComponent().appendingPathComponent("AppModel.swift"), encoding: .utf8)
+        let handOff = try #require(model.range(of: "self.onHandOff?()"))
+        let jump = try #require(model.range(of: "HostApps.jumpBack("))
+        #expect(handOff.lowerBound < jump.lowerBound)
+    }
+}
