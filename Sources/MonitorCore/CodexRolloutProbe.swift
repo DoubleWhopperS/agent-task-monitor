@@ -79,7 +79,7 @@ public final class CodexRolloutProbe: SessionProbe {
         var seen = 0
         let codexProcesses = processes.processes(matching: { $0 == "codex" || $0.hasPrefix("codex-") })
         // The desktop app hosts all its sessions in one process: they are alive while the app runs.
-        let desktopRunning = !HostLocator.desktopApps(.codex, in: processes).isEmpty
+        let desktopRunning = !(HostLocator.sessionApps(.codex, .desktop, in: processes) ?? []).isEmpty
         let titles = readTitles()
         let files = rolloutFiles()
         let present = Set(files.map(\.path))
@@ -171,6 +171,23 @@ public final class CodexRolloutProbe: SessionProbe {
         return found
     }
 
+    /// Labels of sessions found by their rollout's file name, from its first line (`session_meta`: id and start)
+    /// and the title index; one walk of the sessions folder for all keys.
+    public func labels(_ runtime: Runtime, sessionKeys keys: Set<String>) -> [String: SessionLabel] {
+        guard runtime == .codex, !keys.isEmpty else { return [:] }
+        let titles = readTitles()
+        var found: [String: SessionLabel] = [:]
+        for file in rolloutFiles() {
+            let name = file.deletingPathExtension().lastPathComponent
+            guard name.count > 36 else { continue }
+            let key = sessionKey(runtime: .codex, sessionID: String(name.suffix(36)))
+            guard keys.contains(key), found[key] == nil, let summary = known(file), let id = summary.id,
+                  sessionKey(runtime: .codex, sessionID: id) == key else { continue }
+            found[key] = SessionLabel(title: titles[id], sessionID: id, startedAt: summary.startedAt)
+        }
+        return found
+    }
+
     /// Titles by session id. A missing or unreadable index gives none; a line that does not parse is skipped.
     private func readTitles() -> [String: String] {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: index.path),
@@ -186,12 +203,12 @@ public final class CodexRolloutProbe: SessionProbe {
         return byID
     }
 
-    /// `id` → `thread_name` from complete lines of `session_index.jsonl`; a later line of an id replaces an
-    /// earlier one, and an empty name removes the title.
+    /// `id` → `thread_name` from the lines of `session_index.jsonl` that parse as a whole JSON object (a last
+    /// line still being written does not, and is skipped); a later line of an id replaces an earlier one, and an
+    /// empty name removes the title.
     static func titles(fromIndex data: Data) -> [String: String] {
         var byID: [String: String] = [:]
-        guard let lastNewline = data.lastIndex(of: 0x0A) else { return byID }
-        for line in data[data.startIndex...lastNewline].split(separator: 0x0A, omittingEmptySubsequences: true) {
+        for line in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
             guard let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
                   let id = object["id"] as? String else { continue }
             let name = (object["thread_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

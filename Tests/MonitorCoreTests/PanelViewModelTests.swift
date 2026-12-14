@@ -133,9 +133,9 @@ extension PanelViewModelTests {
         #expect(panel.running.first { $0.id == "a" }?.title == "Synthetic task")
     }
 
-    /// Codex ids begin with their creation time: sessions started within the same minute share more than the
-    /// first 6 characters, so the prefix grows until the labels differ.
-    @Test func idsThatShareTheirStartGetALongerPrefix() {
+    /// Codex ids begin with their creation time: sessions started within the same minute can share their first
+    /// 6 characters. The prefix never grows; those cards get a number in the order of their start and id.
+    @Test func idsThatShareTheirStartAndPrefixGetANumber() {
         let panel = Self.panel(Self.snapshot(running: [
             ("a", .codex, "billing-api", nil, "019b2c5e-7a10-7000-8000-000000000001", 10),
             ("b", .codex, "billing-api", nil, "019b2c5e-7a3f-7000-8000-000000000002", 10),
@@ -143,10 +143,9 @@ extension PanelViewModelTests {
         ]))
         let identities = panel.running.map(\.identity)
         #expect(Set(identities).count == 3, "\(identities)")
-        // a and b first differ at the 11th character: the whole group shows 11.
-        #expect(panel.running.first { $0.id == "a" }?.identity == "11:50 开始 · 019b2c5e7a1")
-        #expect(panel.running.first { $0.id == "b" }?.identity == "11:50 开始 · 019b2c5e7a3")
-        #expect(panel.running.first { $0.id == "c" }?.identity == "11:15 开始 · 019b2c11000")
+        #expect(panel.running.first { $0.id == "a" }?.identity == "11:50 开始 · 019b2c（1）")
+        #expect(panel.running.first { $0.id == "b" }?.identity == "11:50 开始 · 019b2c（2）")
+        #expect(panel.running.first { $0.id == "c" }?.identity == "11:15 开始 · 019b2c")
     }
 
     @Test func aSessionStartedOnAnotherDayShowsTheDate() {

@@ -221,6 +221,9 @@ public final class MonitorEngine {
     private var folderSessions: [String: [String: Date]] = [:]
     /// Titles and fallback labels of the sessions of the last poll, and of sessions with an open entry. Never saved.
     private var labels: [String: SessionLabel] = [:]
+    /// Open entries whose label was looked up from their source once (after a restart, or for a session beyond
+    /// the read window), so a source that cannot find them is not walked on every poll. Never saved.
+    private var labelsLookedUp = Set<String>()
     private var lastRunning: [RunningItem] = []
     private var lastSubagents: [String: Int] = [:]
     private var lastRuntimes: [RuntimeStatus] = []
@@ -333,6 +336,17 @@ public final class MonitorEngine {
         for entry in ledger.open where located[entry.sessionKey] == nil {
             located[entry.sessionKey] = locations[entry.sessionKey]
             labeled[entry.sessionKey] = labels[entry.sessionKey]
+        }
+        // Open entries the poll did not label and memory does not know (the app restarted, the session is beyond
+        // the read window): ask their source once, read only.
+        let openKeys = Set(ledger.open.map(\.sessionKey))
+        labelsLookedUp.formIntersection(openKeys)
+        for runtime in Runtime.allCases {
+            let missing = Set(ledger.open.filter { $0.runtime == runtime && labeled[$0.sessionKey] == nil }.map(\.sessionKey))
+                .subtracting(labelsLookedUp)
+            guard !missing.isEmpty, let probes else { continue }
+            labelsLookedUp.formUnion(missing)
+            labeled.merge(probes.labels(runtime, sessionKeys: missing)) { current, _ in current }
         }
         locations = located
         labels = labeled

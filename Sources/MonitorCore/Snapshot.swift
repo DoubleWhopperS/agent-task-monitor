@@ -95,6 +95,13 @@ public final class ProbeSet {
         }
     }
 
+    /// Labels of these sessions from every source of their runtime.
+    public func labels(_ runtime: Runtime, sessionKeys: Set<String>) -> [String: SessionLabel] {
+        probes.reduce(into: [:]) { all, probe in
+            all.merge(probe.labels(runtime, sessionKeys: sessionKeys)) { first, _ in first }
+        }
+    }
+
     /// Where a session is, from the first source of its runtime that knows it.
     public func locate(_ runtime: Runtime, sessionKey: String) -> SessionLocation? {
         for probe in probes {

@@ -268,7 +268,7 @@ extension JumpBackTests {
                                    application: { pid in HostApplication(pid: pid, name: "ChatGPT") })
         #expect(onlyChat.locate(Self.location(.codex, .desktop, host: nil)) == nil)
         let both = StubProcesses(records: [chat, ProcessRecord(pid: 6595, name: "ChatGPT", cwd: "/", bundleID: HostLocator.codexDesktopBundleID)])
-        #expect(HostLocator.desktopApps(.codex, in: both).map(\.pid) == [6595])
+        #expect(HostLocator.sessionApps(.codex, .desktop, in: both)?.map(\.pid) == [6595])
         let outcome = JumpBack.perform(location: Self.location(.codex, .desktop, host: nil), project: "desktop-api",
                                        locate: onlyChat.locate, activate: { _ in true }, copy: { _ in })
         #expect(outcome == .copied)

@@ -52,7 +52,8 @@ public struct HostApplication: Equatable, Sendable {
 }
 
 /// Finds the app that hosts a session. A desktop app session is hosted by the runtime's desktop app (the
-/// Claude app; the Codex app, which ships as ChatGPT.app). Otherwise: the session's process (the one the data source records, otherwise
+/// Claude app; the Codex app, which ships as ChatGPT.app), an Antigravity IDE conversation by the Antigravity
+/// app (`sessionApps`). Otherwise: the session's process (the one the data source records, otherwise
 /// the runtime's CLIs in the session's folder that could be it), then its parents up to the first one that
 /// is a regular app. Nothing is found when the session's own process cannot be told: those processes lead
 /// to different apps (or some to none, e.g. under tmux), or the sessions in the folder cannot each have a
@@ -92,8 +93,8 @@ public struct HostLocator: Sendable {
     /// known to have ended can have a process of its own among the folder's CLIs; if not, some session's
     /// process has exited, perhaps this one's, and none is trusted.
     func candidates(_ location: SessionLocation) -> [ProcessRecord] {
-        if location.entry == .desktop {
-            return Self.desktopApps(location.runtime, in: processes)
+        if let apps = Self.sessionApps(location.runtime, location.entry, in: processes) {
+            return apps
         }
         let folder = location.cwd.map(canonicalPath)
         let clis = processes.processes(matching: Self.cliNames(location.runtime))
@@ -146,22 +147,28 @@ public struct HostLocator: Sendable {
         }
     }
 
-    /// The processes of a runtime's desktop app (its main executable). The Claude app runs as `Claude`. The
-    /// Codex desktop app ships as ChatGPT.app with bundle `com.openai.codex`; the ChatGPT chat app has the
-    /// same process name, so only the bundle tells them apart.
-    public static func desktopApps(_ runtime: Runtime, in processes: ProcessInspecting) -> [ProcessRecord] {
-        switch runtime {
-        case .claudeCode:
+    /// The processes of the app that hosts every session of an entry itself (its main executable), or nil when
+    /// the entry's sessions run in processes of their own. The Claude app runs as `Claude`. The Codex desktop
+    /// app ships as ChatGPT.app with bundle `com.openai.codex`; the ChatGPT chat app has the same process name,
+    /// so only the bundle tells them apart. The Antigravity IDE (`com.google.antigravity`) hosts its
+    /// conversations itself.
+    public static func sessionApps(_ runtime: Runtime, _ entry: Entry, in processes: ProcessInspecting) -> [ProcessRecord]? {
+        switch (runtime, entry) {
+        case (.claudeCode, .desktop):
             return processes.processes(matching: { $0 == "Claude" })
-        case .codex:
+        case (.codex, .desktop):
             return processes.processes(matching: { $0 == "ChatGPT" || $0 == "Codex" })
                 .filter { $0.bundleID == codexDesktopBundleID }
-        case .antigravity:
-            return []
+        case (.antigravity, .gui):
+            return processes.processes(matching: { $0 == "Antigravity" })
+                .filter { $0.bundleID == antigravityBundleID }
+        default:
+            return nil
         }
     }
 
     public static let codexDesktopBundleID = "com.openai.codex"
+    public static let antigravityBundleID = "com.google.antigravity"
 }
 
 /// What a click on a card did. A 「等你处理」 entry is handled either way (`HandledReason.openedCard`); a

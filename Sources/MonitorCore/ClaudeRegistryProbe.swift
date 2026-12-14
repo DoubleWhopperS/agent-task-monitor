@@ -18,9 +18,18 @@ public final class ClaudeRegistryProbe: SessionProbe {
         var status: String?
         var statusUpdatedAt: Double?
         var updatedAt: Double?
-        var name: String?
-        var nameSource: String?
-        var hostSessionId: String?
+        // Only for the title and the experimental link: a value of another type is dropped, not the record.
+        var name: LenientString?
+        var nameSource: LenientString?
+        var hostSessionId: LenientString?
+    }
+
+    /// A string field that reads as nil when it holds another type, so the record still decodes.
+    struct LenientString: Decodable {
+        let value: String?
+        init(from decoder: Decoder) throws {
+            value = try? decoder.singleValueContainer().decode(String.self)
+        }
     }
 
     public let root: URL
@@ -132,8 +141,8 @@ public final class ClaudeRegistryProbe: SessionProbe {
             // Back to idle is recorded with its time; a busy entry whose process is gone has no end record.
             turnEndedAt: state == .completed ? statusAt : nil,
             pid: pid,
-            title: title(name: record.name, source: record.nameSource),
-            hostSessionID: record.hostSessionId.flatMap { $0.isEmpty ? nil : $0 }
+            title: title(name: record.name?.value, source: record.nameSource?.value),
+            hostSessionID: record.hostSessionId?.value.flatMap { $0.isEmpty ? nil : $0 }
         )
     }
 

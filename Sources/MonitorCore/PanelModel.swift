@@ -203,18 +203,32 @@ public struct PanelModel: Equatable, Sendable {
     }
 
     /// Fallback labels for cards without a title (PLAN v3 C1): within each group (runtime and project) of two
-    /// or more such cards, every card whose session is known gets its start time and the first characters of
-    /// its id, 6 or as many more as it takes for the labels of the group to differ (Codex ids begin with
-    /// their creation time, so sessions started close together share their first characters).
+    /// or more such cards, every card whose session is known gets its start time and the first 6 characters of
+    /// its id. Never more of the id: cards whose labels are still the same (Codex ids begin with their creation
+    /// time, so sessions started in the same minute can share their first characters) get a number, in the
+    /// order of their start and id.
+    static let identityPrefixLength = 6
+
     static func identities(_ cards: [(id: String, group: String, label: SessionLabel?)], now: Date,
                            timeZone: TimeZone) -> [String: String] {
         var result: [String: String] = [:]
         for (_, members) in Dictionary(grouping: cards, by: \.group) where members.count >= 2 {
-            let known = members.compactMap { card in card.label.map { (card.id, startText($0.startedAt, now: now, timeZone: timeZone), $0.sessionID.filter { $0 != "-" }) } }
-            let longest = known.map(\.2.count).max() ?? 0
-            var length = 6
-            while length < longest, Set(known.map { "\($0.1)\($0.2.prefix(length))" }).count < known.count { length += 1 }
-            for (id, start, sessionID) in known { result[id] = "\(start) · \(sessionID.prefix(length))" }
+            let known = members.compactMap { card in
+                card.label.map { label in
+                    (id: card.id, label: label,
+                     text: "\(startText(label.startedAt, now: now, timeZone: timeZone)) · \(label.sessionID.filter { $0 != "-" }.prefix(identityPrefixLength))")
+                }
+            }
+            for (text, same) in Dictionary(grouping: known, by: \.text) {
+                guard same.count > 1 else {
+                    result[same[0].id] = text
+                    continue
+                }
+                let ordered = same.sorted {
+                    ($0.label.startedAt ?? .distantPast, $0.label.sessionID) < ($1.label.startedAt ?? .distantPast, $1.label.sessionID)
+                }
+                for (number, card) in ordered.enumerated() { result[card.id] = "\(text)（\(number + 1)）" }
+            }
         }
         return result
     }

@@ -90,15 +90,17 @@ struct SyntheticClaude {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     }
 
-    /// `cwd` defaults to a folder of its own per pid; `name`, `nameSource` and `hostSessionId` are written only when given.
+    /// `cwd` defaults to a folder of its own per pid; `name`, `nameSource` and `hostSessionId` are written only when
+    /// given. `raw` is appended to the object as it is (e.g. `,"name":42`).
     func write(pid: Int32, status: String, at seconds: TimeInterval, entrypoint: String = "cli", cwd: String? = nil,
-               name: String? = nil, nameSource: String? = nil, hostSessionId: String? = nil) throws {
+               name: String? = nil, nameSource: String? = nil, hostSessionId: String? = nil, raw: String = "") throws {
         let started = Int(syntheticBase.timeIntervalSince1970 * 1000)
         let changed = Int(syntheticBase.addingTimeInterval(seconds).timeIntervalSince1970 * 1000)
         var extra = ""
         if let name { extra += ",\"name\":\"\(name)\"" }
         if let nameSource { extra += ",\"nameSource\":\"\(nameSource)\"" }
         if let hostSessionId { extra += ",\"hostSessionId\":\"\(hostSessionId)\"" }
+        extra += raw
         let json = "{\"pid\":\(pid),\"sessionId\":\"\(uuid(Int(pid)))\",\"cwd\":\"\(cwd ?? "/work/synthetic-claude-\(pid)")\",\"startedAt\":\(started),"
             + "\"kind\":\"interactive\",\"entrypoint\":\"\(entrypoint)\",\"status\":\"\(status)\",\"statusUpdatedAt\":\(changed),\"updatedAt\":\(changed)\(extra)}"
         try Data(json.utf8).write(to: file(pid))

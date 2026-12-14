@@ -147,9 +147,13 @@ public protocol SessionProbe: AnyObject {
     /// running now could still host, including sessions `observe` no longer returns (beyond the read window).
     /// Empty when the source keeps no such sessions (e.g. a registry whose files go when the process exits).
     func sessions(_ runtime: Runtime, inFolder cwd: String) -> [String: Date]
+    /// What tells these sessions of `runtime` apart on their cards (title, id and start), by session key, also
+    /// for sessions `observe` no longer returns. Only sessions the source can still find are in the result.
+    func labels(_ runtime: Runtime, sessionKeys: Set<String>) -> [String: SessionLabel]
 }
 
 extension SessionProbe {
     public func locate(_ runtime: Runtime, sessionKey: String) -> SessionLocation? { nil }
     public func sessions(_ runtime: Runtime, inFolder cwd: String) -> [String: Date] { [:] }
+    public func labels(_ runtime: Runtime, sessionKeys: Set<String>) -> [String: SessionLabel] { [:] }
 }
