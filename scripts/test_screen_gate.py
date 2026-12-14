@@ -20,7 +20,7 @@ import screen_gate  # noqa: E402
 # The fake TUI draws one screen, echoes typed characters into an input line and, depending on the mode,
 # switches to another screen. Every chunk it reads is recorded with whether the switch had happened.
 FAKE_TUI = r'''
-import json, os, sys, time, tty
+import json, os, sys, threading, time, tty
 mode, record, switch_at = sys.argv[1], sys.argv[2], int(sys.argv[3])
 tty.setraw(0)
 CODEX_FOOTER = ["", "  GPT-6.2-Astra low · ~/demo", "  ← for agents · ? for shortcuts"]
@@ -31,6 +31,8 @@ STATIC = {
                      "❯ 1. No, exit", "  2. Yes, I trust this folder", "", "  ⏸ manual mode on"],
     "command-center": ["Agent command center", "", "› Ask Codex to do anything", "", "  GPT-6.2-Astra low · ~/demo"],
     "unknown": ["Welcome! Press any key to continue."],
+    # Claude's startup notice with something unrecognised under it: it matches the startup screen.
+    "claude-renderer-stuck": ["Error: fullscreen renderer didn't finish starting", "", "Press any key to retry"],
 }
 QUERIES = [b"\x1b[6n", b"\x1b[c", b"\x1b]11;?\x1b\\", b"\x1b[?u"]  # cursor, attributes, colour, keyboard
 switched = False
@@ -62,6 +64,21 @@ elif mode == "cleared-then-query":  # the unknown screen first, then cleared, th
     draw(STATIC["unknown"])
     time.sleep(0.3)
     os.write(1, b"\x1b[2J\x1b[H" + QUERIES[switch_at])
+elif mode == "unknown-animated":  # an unknown screen whose spinner keeps changing
+    switched = True
+    def animate():
+        for i in range(200):
+            draw(["Loading " + "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[i % 10], "Press any key to continue."])
+            time.sleep(0.1)
+    threading.Thread(target=animate, daemon=True).start()
+elif mode == "slow-draw":  # a test screen drawn in three pieces 0.9 s apart (unknown in between)
+    os.write(1, b"\x1b[2J\x1b[H  >_ OpenAI Codex (v0.0.0)")
+    time.sleep(0.9)
+    os.write(1, "\r\n\r\n› ".encode())
+    time.sleep(0.9)
+    os.write(1, "\r\n".join([""] + CODEX_FOOTER).encode())
+elif mode == "codex-starting":  # Codex's loading screen with the empty composer
+    draw(["  >_ OpenAI Codex (v0.167.0)", "     loading", "", "› Ask Codex to do anything", "  ? for shortcuts"])
 elif mode == "input-query":  # a test screen, then a cursor position query
     input_screen()
     time.sleep(0.3)
@@ -78,7 +95,7 @@ while True:
         break
     with open(record, "a") as f:
         f.write(json.dumps({"after_switch": switched, "bytes": data.hex()}) + "\n")
-    if switched or mode in ("dsr", "input-query"):
+    if switched or mode in ("dsr", "input-query", "slow-draw", "codex-starting"):
         continue
     for b in data:
         ch = chr(b)
@@ -268,11 +285,78 @@ class ScreenGateTests(unittest.TestCase):
                     while term.alive() and time.time() < deadline:
                         time.sleep(0.02)
                     self.assertFalse(term.alive(), "the CLI must be killed (it never exits by itself)")
-                    self.assertLess(time.time() - started, 3, "killed at the query")
+                    # The reason shows the query stopped it, not the UNKNOWN_LIMIT timeout; the time bound
+                    # only allows for a slow start of the fake TUI on a loaded machine.
                     self.assertIn("queried the terminal", term.stopped or "")
+                    self.assertLess(time.time() - started, 5)
                     time.sleep(0.3)
                     self.assertEqual(self.received(), [], "the CLI received no byte")
                     self.assertEqual(self.sent_to(term), b"", "no byte was written to its terminal")
+                    self.assertEqual(term.bytes_written, 0)
+
+    # -- 5. a screen that stays off the whitelist is stopped without a write ---------------------------
+    def wait_dead(self, term, timeout):
+        deadline = time.time() + timeout
+        while term.alive() and time.time() < deadline:
+            time.sleep(0.05)
+
+    def test_unknown_screen_that_stays_without_queries_is_stopped_within_the_limit(self):
+        """The reviewer's case: a complete unknown screen that waits for input and sends no terminal query.
+        It is stopped UNKNOWN_LIMIT seconds after it appeared, with no byte written; an unknown screen
+        that keeps animating is stopped the same way."""
+        limit = screen_gate.GatedTerminal.UNKNOWN_LIMIT
+        for mode in ("unknown", "unknown-animated"):
+            with self.subTest(mode=mode):
+                self.record = os.path.join(self.dir, f"received-{mode}.jsonl")
+                term = self.start(mode)
+                shown = time.time()
+                self.wait_dead(term, limit + 3)
+                elapsed = time.time() - shown
+                self.assertFalse(term.alive(), "the CLI is killed without any write")
+                self.assertGreater(elapsed, limit - 0.5, "not before the limit")
+                self.assertLess(elapsed, limit + 1.5, "soon after the limit")
+                self.assertIn(f"not a test screen for {limit:g} s", term.stopped or "")
+                self.assertEqual(self.received(), [], "the CLI received no byte")
+                self.assertEqual(self.sent_to(term), b"")
+                self.assertEqual(term.bytes_written, 0)
+
+    def test_screen_drawn_in_pieces_is_not_stopped(self):
+        """Half-drawn frames are off the whitelist only until the next piece arrives (here 1.8 s in all)."""
+        term = self.start("slow-draw")
+        time.sleep(screen_gate.GatedTerminal.UNKNOWN_LIMIT + 1.5)
+        self.assertIsNone(term.stopped)
+        self.assertTrue(term.alive())
+        self.assertEqual(term.classify().name, "input")
+
+    def test_codex_startup_screen_is_not_stopped_and_takes_no_key(self):
+        term = self.start("codex-starting")
+        time.sleep(screen_gate.GatedTerminal.UNKNOWN_LIMIT + 1)
+        self.assertIsNone(term.stopped)
+        self.assertEqual(term.classify().name, "starting")
+        with self.assertRaises(screen_gate.UnsafeScreen):
+            term.press("enter")
+        self.assert_stopped(term)
+        self.assertEqual(self.received(), [])
+        self.assertEqual(self.sent_to(term), b"")
+
+    def test_startup_screen_that_stays_is_stopped_within_the_startup_limit(self):
+        """A startup screen takes no key and may stay only STARTUP_LIMIT seconds (2 s here): the CLI is then
+        stopped with no byte written, also when unrecognised content shares the screen with the startup text."""
+        with mock.patch.object(screen_gate.GatedTerminal, "STARTUP_LIMIT", 2.0):
+            for mode, policy in (("codex-starting", "codex"), ("claude-renderer-stuck", "claude")):
+                with self.subTest(mode=mode):
+                    self.record = os.path.join(self.dir, f"received-{mode}.jsonl")
+                    term = self.start(mode, policy=policy)
+                    self.assertEqual(term.classify().name, "starting")
+                    shown = time.time()
+                    self.wait_dead(term, 5)
+                    elapsed = time.time() - shown
+                    self.assertFalse(term.alive(), "the CLI is killed without any write")
+                    self.assertGreater(elapsed, 1.3, "not before the limit")
+                    self.assertLess(elapsed, 3.5, "soon after the limit")
+                    self.assertIn("startup screen for 2 s", term.stopped or "")
+                    self.assertEqual(self.received(), [], "the CLI received no byte")
+                    self.assertEqual(self.sent_to(term), b"")
                     self.assertEqual(term.bytes_written, 0)
 
     def test_cursor_query_on_a_blank_start_screen_is_answered_and_counted(self):

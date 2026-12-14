@@ -94,7 +94,8 @@ public final class CodexRolloutProbe: SessionProbe {
                 lastUserInputAt: summary.lastUserInputAt,
                 parentSessionID: summary.parentID,
                 isSubagent: summary.isSubagent,
-                turnStartedAt: summary.turnStartedAt
+                turnStartedAt: summary.turnStartedAt,
+                turnEndedAt: ["task_complete", "turn_aborted"].contains(summary.lastLifecycle ?? "") ? summary.lastLifecycleAt : nil
             ))
         }
         let status: SourceStatus = (seen > 0 && unreadable == seen) ? .readLimited("rollout format not recognised") : .ok

@@ -70,12 +70,15 @@ public struct SessionObservation: Sendable, Equatable {
     public var isSubagent: Bool
     /// Earliest data-source timestamp of the current (or last) turn; nil when the source cannot tell.
     public var turnStartedAt: Date?
+    /// When the data source recorded the end of the last turn (a completion or abort record); nil while a
+    /// turn runs, and when it ended because the process vanished (the source recorded no end).
+    public var turnEndedAt: Date?
 
     public init(
         runtime: Runtime, entry: Entry, entryRaw: String, sessionID: String, cwd: String?,
         state: SessionState, rawStatus: String, processAlive: Bool?, startedAt: Date?,
         statusUpdatedAt: Date?, lastUserInputAt: Date?, parentSessionID: String?, isSubagent: Bool,
-        turnStartedAt: Date? = nil
+        turnStartedAt: Date? = nil, turnEndedAt: Date? = nil
     ) {
         self.runtime = runtime
         self.entry = entry
@@ -91,6 +94,7 @@ public struct SessionObservation: Sendable, Equatable {
         self.parentSessionID = parentSessionID
         self.isSubagent = isSubagent
         self.turnStartedAt = turnStartedAt
+        self.turnEndedAt = turnEndedAt
     }
 }
 
@@ -101,12 +105,17 @@ public struct ProbeResult: Sendable {
     public var source: String
     public var status: SourceStatus
     public var sessions: [SessionObservation]
+    /// For a read-limited source that read everything except some sessions it can name: their ids. nil when
+    /// the source cannot say which sessions it missed.
+    public var unreadableSessionIDs: Set<String>?
 
-    public init(runtime: Runtime, source: String, status: SourceStatus, sessions: [SessionObservation]) {
+    public init(runtime: Runtime, source: String, status: SourceStatus, sessions: [SessionObservation],
+                unreadableSessionIDs: Set<String>? = nil) {
         self.runtime = runtime
         self.source = source
         self.status = status
         self.sessions = sessions
+        self.unreadableSessionIDs = unreadableSessionIDs
     }
 }
 

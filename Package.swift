@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [
         .executable(name: "atm-probe", targets: ["atm-probe"]),
+        .executable(name: "AgentTaskMonitor", targets: ["AgentTaskMonitor"]),
     ],
     targets: [
         .target(
@@ -14,6 +15,10 @@ let package = Package(
         ),
         .executableTarget(
             name: "atm-probe",
+            dependencies: ["MonitorCore"]
+        ),
+        .executableTarget(
+            name: "AgentTaskMonitor",
             dependencies: ["MonitorCore"]
         ),
         .testTarget(
