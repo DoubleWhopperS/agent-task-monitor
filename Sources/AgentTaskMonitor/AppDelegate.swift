@@ -164,6 +164,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
 
     func popoverDidClose(_ notification: Notification) {
         stopWatching()
+        model.panelClosed()
     }
 }
 

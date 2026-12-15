@@ -8,25 +8,18 @@ struct PanelView: View {
     @Bindable var model: AppModel
     /// Offscreen rendering: no scroll view, natural height.
     var rendering = false
-    /// The height while the bottom edge is being dragged.
-    @State private var dragHeight: Double?
-    /// Where a drag started: the panel's height and the pointer's height on the screen.
-    @State private var dragStart: (height: Double, pointerY: Double)?
     /// The panel's laid-out height, the starting point of a first drag.
     @State private var shownHeight: Double = Preferences.panelMinHeight
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            switch model.page {
-            case .tasks: tasks
-            case .status: RuntimeStatusPage(runtimes: model.snapshot.runtimes) { model.page = .tasks }
-            case .settings: SettingsPage(model: model)
-            }
-            if !rendering { ResizeHandle(gesture: resize) }
+            // The page takes all the height the grip leaves, so the grip stays on the panel's bottom edge.
+            page.frame(maxHeight: rendering ? nil : .infinity, alignment: .top)
+            if !rendering { ResizeHandle(gesture: resize, hover: model.showResizeCursor) }
         }
         .frame(width: 380, alignment: .top)
-        .frame(minHeight: rendering ? nil : fixedHeight ?? Preferences.panelMinHeight,
-               maxHeight: rendering ? nil : fixedHeight ?? 600, alignment: .top)
+        .frame(minHeight: rendering ? nil : model.panelHeight ?? Preferences.panelMinHeight,
+               maxHeight: rendering ? nil : model.panelHeight ?? 600, alignment: .top)
         .background(GeometryReader { proxy in
             Color.clear
                 .onAppear { shownHeight = proxy.size.height }
@@ -35,32 +28,25 @@ struct PanelView: View {
         .background(Palette.background)
     }
 
-    /// The height being dragged, else the one the user set last (kept on the screen); nil: the default range.
-    private var fixedHeight: Double? {
-        if let dragHeight { return dragHeight }
-        return model.preferences.panelHeight.map { Preferences.clampedPanelHeight($0, maxHeight: model.panelMaxHeight) }
+    @ViewBuilder private var page: some View {
+        switch model.page {
+        case .tasks: tasks
+        case .status: scrolling(RuntimeStatusPage(runtimes: model.snapshot.runtimes) { model.page = .tasks })
+        case .settings: scrolling(SettingsPage(model: model))
+        }
+    }
+
+    /// A page taller than the panel scrolls instead of being cut off.
+    @ViewBuilder private func scrolling(_ content: some View) -> some View {
+        if rendering { content } else { ScrollView { content } }
     }
 
     /// Dragging the bottom edge. The pointer is read in screen coordinates, which do not move while the panel
-    /// grows below its fixed top; the height is saved when the drag ends.
+    /// grows below its fixed top.
     private var resize: some Gesture {
         DragGesture(minimumDistance: 1)
-            .onChanged { _ in
-                let pointerY = NSEvent.mouseLocation.y
-                if dragStart == nil {
-                    dragStart = (fixedHeight ?? shownHeight, pointerY)
-                    model.onPanelResizing?(true)
-                }
-                guard let start = dragStart else { return }
-                dragHeight = Preferences.clampedPanelHeight(start.height + start.pointerY - pointerY,
-                                                            maxHeight: model.panelMaxHeight)
-            }
-            .onEnded { _ in
-                if let dragHeight { model.update { $0.panelHeight = dragHeight } }
-                dragHeight = nil
-                dragStart = nil
-                model.onPanelResizing?(false)
-            }
+            .onChanged { _ in model.dragPanel(shownHeight: shownHeight, pointerY: NSEvent.mouseLocation.y) }
+            .onEnded { _ in model.endPanelDrag() }
     }
 
     private var tasks: some View {
@@ -328,14 +314,14 @@ struct EmptyRow: View {
 /// The panel's bottom edge: a grip to drag up or down to change the panel's height.
 struct ResizeHandle<Drag: Gesture>: View {
     let gesture: Drag
+    /// The pointer came onto the grip (true) or left it (false).
+    let hover: (Bool) -> Void
 
     var body: some View {
         Capsule().fill(Color.secondary.opacity(0.4)).frame(width: 36, height: 4)
             .frame(maxWidth: .infinity).frame(height: 12)
             .contentShape(Rectangle())
-            .onHover { inside in
-                if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
-            }
+            .onHover(perform: hover)
             .gesture(gesture)
             .accessibilityElement()
             .accessibilityLabel("拖动调整面板高度")
