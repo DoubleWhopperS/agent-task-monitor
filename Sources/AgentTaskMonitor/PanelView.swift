@@ -8,18 +8,45 @@ struct PanelView: View {
     @Bindable var model: AppModel
     /// Offscreen rendering: no scroll view, natural height.
     var rendering = false
+    /// The panel's laid-out height, the starting point of a first drag.
+    @State private var shownHeight: Double = Preferences.panelMinHeight
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            switch model.page {
-            case .tasks: tasks
-            case .status: RuntimeStatusPage(runtimes: model.snapshot.runtimes) { model.page = .tasks }
-            case .settings: SettingsPage(model: model)
-            }
+            // The page takes all the height the grip leaves, so the grip stays on the panel's bottom edge.
+            page.frame(maxHeight: rendering ? nil : .infinity, alignment: .top)
+            if !rendering { ResizeHandle(gesture: resize, hover: model.showResizeCursor) }
         }
         .frame(width: 380, alignment: .top)
-        .frame(minHeight: rendering ? nil : 420, maxHeight: rendering ? nil : 600, alignment: .top)
+        .frame(minHeight: rendering ? nil : model.panelHeight ?? Preferences.panelMinHeight,
+               maxHeight: rendering ? nil : model.panelHeight ?? 600, alignment: .top)
+        .background(GeometryReader { proxy in
+            Color.clear
+                .onAppear { shownHeight = proxy.size.height }
+                .onChange(of: proxy.size.height) { _, height in shownHeight = height }
+        })
         .background(Palette.background)
+    }
+
+    @ViewBuilder private var page: some View {
+        switch model.page {
+        case .tasks: tasks
+        case .status: scrolling(RuntimeStatusPage(runtimes: model.snapshot.runtimes) { model.page = .tasks })
+        case .settings: scrolling(SettingsPage(model: model))
+        }
+    }
+
+    /// A page taller than the panel scrolls instead of being cut off.
+    @ViewBuilder private func scrolling(_ content: some View) -> some View {
+        if rendering { content } else { ScrollView { content } }
+    }
+
+    /// Dragging the bottom edge. The pointer is read in screen coordinates, which do not move while the panel
+    /// grows below its fixed top.
+    private var resize: some Gesture {
+        DragGesture(minimumDistance: 1)
+            .onChanged { _ in model.dragPanel(shownHeight: shownHeight, pointerY: NSEvent.mouseLocation.y) }
+            .onEnded { _ in model.endPanelDrag() }
     }
 
     private var tasks: some View {
@@ -281,6 +308,23 @@ struct EmptyRow: View {
 
     var body: some View {
         Text(text).font(.system(size: 12)).foregroundStyle(.secondary).padding(.vertical, 4)
+    }
+}
+
+/// The panel's bottom edge: a grip to drag up or down to change the panel's height.
+struct ResizeHandle<Drag: Gesture>: View {
+    let gesture: Drag
+    /// The pointer came onto the grip (true) or left it (false).
+    let hover: (Bool) -> Void
+
+    var body: some View {
+        Capsule().fill(Color.secondary.opacity(0.4)).frame(width: 36, height: 4)
+            .frame(maxWidth: .infinity).frame(height: 12)
+            .contentShape(Rectangle())
+            .onHover(perform: hover)
+            .gesture(gesture)
+            .accessibilityElement()
+            .accessibilityLabel("拖动调整面板高度")
     }
 }
 

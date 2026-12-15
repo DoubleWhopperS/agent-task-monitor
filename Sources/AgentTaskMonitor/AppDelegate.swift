@@ -69,13 +69,17 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     /// Event monitors and the resign-active observer, while the panel is shown.
     private var monitors: [Any] = []
     private var resignObserver: NSObjectProtocol?
+    /// Room kept between the panel and the screen's visible area: the popover arrow and a gap at the bottom.
+    private static let panelScreenMargin: Double = 40
 
     init(model: AppModel) {
         self.model = model
         super.init()
         popover.behavior = .applicationDefined
         popover.delegate = self
-        popover.contentViewController = NSHostingController(rootView: PanelView(model: model))
+        let host = NSHostingController(rootView: PanelView(model: model))
+        host.sizingOptions = .preferredContentSize // the popover follows the panel's height as it is dragged
+        popover.contentViewController = host
         item.button?.target = self
         item.button?.action = #selector(toggle)
         item.button?.imagePosition = .imageLeading
@@ -91,6 +95,8 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
                 }
             })
         model.onHandOff = { [weak self] in self?.dismissal?.handingOff() }
+        // No resize animation while the bottom edge is dragged, so the edge stays under the pointer.
+        model.onPanelResizing = { [weak self] resizing in self?.popover.animates = !resizing }
     }
 
     func update(_ state: MenuBarState) {
@@ -102,6 +108,9 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
 
     func open() {
         guard let button = item.button, !popover.isShown else { return }
+        if let visible = (button.window?.screen ?? NSScreen.main)?.visibleFrame {
+            model.panelMaxHeight = visible.height - Self.panelScreenMargin
+        }
         model.panelOpened()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         watch()
@@ -155,6 +164,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
 
     func popoverDidClose(_ notification: Notification) {
         stopWatching()
+        model.panelClosed()
     }
 }
 

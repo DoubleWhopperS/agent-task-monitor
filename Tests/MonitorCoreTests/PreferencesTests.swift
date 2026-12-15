@@ -284,6 +284,43 @@ import Testing
         #expect(loaded.reminderOffsets == [15 * 60, 45 * 60])
     }
 
+    // MARK: - Panel height
+
+    @Test func aDraggedPanelHeightIsKeptAcrossARestart() {
+        let store = temporaryStore()
+        let (engine, _) = makeEngine(store: store)
+        engine.setPreferences(settings { $0.panelHeight = 712.5 })
+        let (restarted, _) = makeEngine(store: store)
+        #expect(restarted.preferences.panelHeight == 712.5)
+    }
+
+    @Test func aPanelThatWasNeverDraggedHasNoHeight() throws {
+        let store = temporaryStore()
+        #expect(Preferences.default.panelHeight == nil)
+        try FileManager.default.createDirectory(at: store.directory, withIntermediateDirectories: true)
+        try Data(#"{"sound": false}"#.utf8).write(to: store.preferencesURL)
+        #expect(store.loadPreferences().panelHeight == nil, "a file from before the drag handle")
+        let saved = try String(decoding: JSONEncoder().encode(Preferences.default), as: UTF8.self)
+        #expect(!saved.contains("panelHeight"), "nothing is written until the panel is dragged")
+    }
+
+    @Test func aPanelHeightOfAnotherTypeIsDroppedAndTheRestKept() throws {
+        let store = temporaryStore()
+        try FileManager.default.createDirectory(at: store.directory, withIntermediateDirectories: true)
+        try Data(#"{"panelHeight": "tall", "sound": false}"#.utf8).write(to: store.preferencesURL)
+        let loaded = store.loadPreferences()
+        #expect(loaded.panelHeight == nil)
+        #expect(loaded.sound == false)
+    }
+
+    @Test func thePanelHeightStaysBetweenTheMinimumAndTheScreen() {
+        #expect(Preferences.clampedPanelHeight(300, maxHeight: 900) == Preferences.panelMinHeight)
+        #expect(Preferences.clampedPanelHeight(650, maxHeight: 900) == 650)
+        #expect(Preferences.clampedPanelHeight(1200, maxHeight: 900) == 900, "a height from a taller screen fits this one")
+        #expect(Preferences.clampedPanelHeight(600, maxHeight: 380) == Preferences.panelMinHeight,
+                "a screen shorter than the minimum still gets the minimum")
+    }
+
     // MARK: - Launch at login (injected; no real login item is registered)
 
     final class FakeLoginItem: LoginItemControlling {

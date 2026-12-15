@@ -25,14 +25,27 @@ public struct Preferences: Codable, Equatable, Sendable {
     public static let reminderIntervalChoices: [Int?] = [5, 10, 15, 30, 60, nil]
     public static let handledRetentionChoices = [1, 24, 72, 168]
 
+    /// The panel's height in points, set by dragging its bottom edge. nil until the user drags it; the panel
+    /// then keeps its own height (`panelMinHeight` to 600).
+    public var panelHeight: Double?
+    /// The panel is never dragged shorter than this.
+    public static let panelMinHeight: Double = 420
+
+    /// A dragged or stored height kept between `panelMinHeight` and `maxHeight`, the room the screen leaves
+    /// below the menu bar. A screen too short for the minimum still gets the minimum.
+    public static func clampedPanelHeight(_ height: Double, maxHeight: Double) -> Double {
+        min(max(height, panelMinHeight), max(panelMinHeight, maxHeight))
+    }
+
     public init(reminderIntervalMinutes: Int?, mutedUntil: Date?, sound: Bool, privacyMode: Bool, handledRetentionHours: Int,
-                experimentalSessionLinks: Bool = false) {
+                experimentalSessionLinks: Bool = false, panelHeight: Double? = nil) {
         self.reminderIntervalMinutes = reminderIntervalMinutes
         self.mutedUntil = mutedUntil
         self.sound = sound
         self.privacyMode = privacyMode
         self.handledRetentionHours = handledRetentionHours
         self.experimentalSessionLinks = experimentalSessionLinks
+        self.panelHeight = panelHeight
     }
 
     /// Follow-up reminders after an entry entered 「等你处理」.
@@ -76,6 +89,7 @@ public struct Preferences: Codable, Equatable, Sendable {
         privacyMode = try container.decodeIfPresent(Bool.self, forKey: .privacyMode) ?? defaults.privacyMode
         handledRetentionHours = try container.decodeIfPresent(Int.self, forKey: .handledRetentionHours) ?? defaults.handledRetentionHours
         experimentalSessionLinks = try container.decodeIfPresent(Bool.self, forKey: .experimentalSessionLinks) ?? defaults.experimentalSessionLinks
+        panelHeight = try? container.decodeIfPresent(Double.self, forKey: .panelHeight) // a value of another type: not set
         // Only the values the settings page offers: anything else (an edited file) takes the default.
         if !Self.reminderIntervalChoices.contains(reminderIntervalMinutes) { reminderIntervalMinutes = defaults.reminderIntervalMinutes }
         if !Self.handledRetentionChoices.contains(handledRetentionHours) { handledRetentionHours = defaults.handledRetentionHours }
@@ -89,10 +103,11 @@ public struct Preferences: Codable, Equatable, Sendable {
         try container.encode(privacyMode, forKey: .privacyMode)
         try container.encode(handledRetentionHours, forKey: .handledRetentionHours)
         try container.encode(experimentalSessionLinks, forKey: .experimentalSessionLinks)
+        try container.encodeIfPresent(panelHeight, forKey: .panelHeight)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case reminderIntervalMinutes, mutedUntil, sound, privacyMode, handledRetentionHours, experimentalSessionLinks
+        case reminderIntervalMinutes, mutedUntil, sound, privacyMode, handledRetentionHours, experimentalSessionLinks, panelHeight
     }
 }
 

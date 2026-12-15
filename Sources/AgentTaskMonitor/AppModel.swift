@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import MonitorCore
 import Observation
 
@@ -18,12 +18,22 @@ final class AppModel {
     private(set) var loginItemError: String?
     /// One line about the last card click, shown at the bottom of the panel.
     private(set) var notice: String?
+    /// The tallest the panel may be: the room below the menu bar on the panel's screen, set when it opens.
+    var panelMaxHeight: Double = 800
+    /// The height while the panel's bottom edge is being dragged.
+    private var panelDragHeight: Double?
+    /// Where a drag started: the panel's height and the pointer's height on the screen.
+    @ObservationIgnored private var panelDragStart: (height: Double, pointerY: Double)?
+    /// Whether the resize cursor is on the cursor stack, so that it is pushed and popped once.
+    @ObservationIgnored private var resizeCursorShown = false
 
     @ObservationIgnored private let runner: EngineRunner?
     @ObservationIgnored private let loginItems: LoginItemControlling
     @ObservationIgnored var onSnapshot: ((MonitorSnapshot) -> Void)?
     /// Called right before a card click brings the session's app forward, so the panel stays open.
     @ObservationIgnored var onHandOff: (() -> Void)?
+    /// Called when a drag on the panel's bottom edge starts (true) and ends (false).
+    @ObservationIgnored var onPanelResizing: ((Bool) -> Void)?
 
     /// Live model fed by `runner`.
     init(runner: EngineRunner, loginItems: LoginItemControlling) {
@@ -87,6 +97,45 @@ final class AppModel {
     func panelOpened() {
         notice = nil
         loginItem = loginItems.status
+    }
+
+    /// The panel closed. A drag or a hover it interrupted may never report its end, so both end here.
+    func panelClosed() {
+        endPanelDrag()
+        showResizeCursor(false)
+    }
+
+    // MARK: - Panel height
+
+    /// The height being dragged, else the one the user set last (kept on the screen); nil: the default range.
+    var panelHeight: Double? {
+        panelDragHeight ?? preferences.panelHeight.map { Preferences.clampedPanelHeight($0, maxHeight: panelMaxHeight) }
+    }
+
+    /// The panel's bottom edge is dragged to `pointerY` (screen coordinates). `shownHeight`: the panel's laid-out
+    /// height, the starting point when the user has not set one.
+    func dragPanel(shownHeight: Double, pointerY: Double) {
+        let start = panelDragStart ?? (panelHeight ?? shownHeight, pointerY)
+        if panelDragStart == nil {
+            panelDragStart = start
+            onPanelResizing?(true)
+        }
+        panelDragHeight = Preferences.clampedPanelHeight(start.height + start.pointerY - pointerY, maxHeight: panelMaxHeight)
+    }
+
+    /// Saves the dragged height. Does nothing when no drag is under way.
+    func endPanelDrag() {
+        guard panelDragStart != nil else { return }
+        if let height = panelDragHeight { update { $0.panelHeight = height } }
+        panelDragHeight = nil
+        panelDragStart = nil
+        onPanelResizing?(false)
+    }
+
+    func showResizeCursor(_ shown: Bool) {
+        guard shown != resizeCursorShown else { return }
+        resizeCursorShown = shown
+        if shown { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
     }
 
     // MARK: - Settings

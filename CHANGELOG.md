@@ -2,6 +2,12 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 新增
+
+- 面板可拖底边调高度（最矮 420 点，最高到屏幕底部），并记住调好的高度。
+
 ## [0.1.0] - 未发布
 
 第一个公开版本：只用源码和构建脚本发布，在本机构建出 ad-hoc 签名的 `.app`。
